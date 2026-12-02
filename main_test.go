@@ -750,3 +750,20 @@ func TestUploadTokenSuccessClearsFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestAnonymousRateLimitBeforeParse(t *testing.T) {
+	setAuth(t, "")
+	old := cfgUploadRate
+	cfgUploadRate = 1
+	t.Cleanup(func() { cfgUploadRate = old })
+	const ip = "203.0.113.53"
+	storedName(t, doUpload(t, upload{name: "r.txt", data: []byte("x"), headers: map[string]string{"X-Real-IP": ip}}))
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("garbage"))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	req.Header.Set("X-Real-IP", ip)
+	rec := httptest.NewRecorder()
+	testHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-limit upload: got %d, want 429 before the body is parsed", rec.Code)
+	}
+}

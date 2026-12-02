@@ -848,6 +848,16 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Per-IP rate limit for anonymous uploads only; token holders and
+	// logged-in users are trusted (revoke the token to stop abuse). Checked
+	// before the body is parsed so a limited client cannot keep the server
+	// spooling uploads it will reject.
+	if !cfgRequireAuth && !checkUploadRateLimit(ip) {
+		plainErr(w, http.StatusTooManyRequests,
+			fmt.Sprintf("Upload rate limit exceeded (%d/hour)", cfgUploadRate))
+		return
+	}
+
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		plainErr(w, http.StatusBadRequest, "Bad request: "+err.Error())
 		return
@@ -864,14 +874,6 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		usedTokenID = id
-	}
-
-	// Per-IP rate limit for anonymous uploads only; token holders and
-	// logged-in users are trusted (revoke the token to stop abuse).
-	if !cfgRequireAuth && !checkUploadRateLimit(ip) {
-		plainErr(w, http.StatusTooManyRequests,
-			fmt.Sprintf("Upload rate limit exceeded (%d/hour)", cfgUploadRate))
-		return
 	}
 
 	f, hdr, err := r.FormFile("file")
