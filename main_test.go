@@ -773,7 +773,7 @@ func adminLogin(ip, pw string) int {
 
 func TestLoginRateLimitParallel(t *testing.T) {
 	const ip = "203.0.113.50"
-	t.Cleanup(func() { clearLoginFail(ip) })
+	t.Cleanup(func() { clearLoginFail(loginKey{"admin", ip}) })
 	var wg sync.WaitGroup
 	var allowed atomic.Int32
 	for i := 0; i < 50; i++ {
@@ -797,7 +797,7 @@ func TestLoginRateLimitParallel(t *testing.T) {
 func TestUploadTokenRateLimited(t *testing.T) {
 	setAuth(t, "secret")
 	const ip = "203.0.113.51"
-	t.Cleanup(func() { clearLoginFail(ip) })
+	t.Cleanup(func() { clearLoginFail(loginKey{"upload", ip}) })
 	bad := upload{name: "a.txt", data: []byte("x"), headers: map[string]string{"X-Real-IP": ip, "Authorization": "Bearer wrong"}}
 	for i := 0; i < maxLoginAttempts; i++ {
 		if rec := doUpload(t, bad); rec.Code != http.StatusUnauthorized {
@@ -821,10 +821,32 @@ func TestUploadTokenRateLimited(t *testing.T) {
 	}
 }
 
+// A valid upload token must not clear the admin password's failure count.
+func TestAdminAndUploadLimitsAreSeparate(t *testing.T) {
+	setAuth(t, "secret")
+	const ip = "203.0.113.54"
+	t.Cleanup(func() {
+		clearLoginFail(loginKey{"admin", ip})
+		clearLoginFail(loginKey{"upload", ip})
+	})
+	for i := 0; i < maxLoginAttempts; i++ {
+		if code := adminLogin(ip, "wrong"); code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d, want 401", i, code)
+		}
+	}
+	good := upload{name: "a.txt", data: []byte("x"), headers: map[string]string{"X-Real-IP": ip, "Authorization": "Bearer secret"}}
+	if rec := doUpload(t, good); rec.Code != http.StatusOK {
+		t.Fatalf("upload with valid token while admin locked: got %d, want 200", rec.Code)
+	}
+	if code := adminLogin(ip, "adminpw"); code != http.StatusTooManyRequests {
+		t.Fatalf("admin login after valid upload: got %d, want 429", code)
+	}
+}
+
 func TestUploadTokenSuccessClearsFailures(t *testing.T) {
 	setAuth(t, "secret")
 	const ip = "203.0.113.52"
-	t.Cleanup(func() { clearLoginFail(ip) })
+	t.Cleanup(func() { clearLoginFail(loginKey{"upload", ip}) })
 	for i := 0; i < 3*maxLoginAttempts; i++ {
 		tok := "wrong"
 		if i%2 == 1 {

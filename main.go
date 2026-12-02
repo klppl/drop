@@ -457,45 +457,56 @@ type loginAttempt struct {
 	last  time.Time
 }
 
+// loginKey separates admin-password failures from upload-token failures, so
+// a valid upload token cannot clear the admin password's failure count.
+type loginKey struct {
+	role string // "admin" or "upload"
+	ip   string
+}
+
 var (
 	loginFailsMu sync.Mutex
-	loginFails   = map[string]loginAttempt{}
+	loginFails   = map[loginKey]loginAttempt{}
 )
 
-// allowLoginAttempt reserves one login attempt for ip and reports whether it
-// is allowed. Checking and counting happen under one lock so parallel requests
-// cannot all pass the check before any failure is recorded. A successful
-// login calls clearLoginFail, so only failures stay counted.
-func allowLoginAttempt(ip string) bool {
+// tryLogin runs verify and records a failure under one lock, so parallel
+// requests cannot all pass the check before any failure is counted. Valid
+// credentials never use up attempts and clear earlier failures.
+func tryLogin(key loginKey, verify func() bool) (valid, limited bool) {
 	loginFailsMu.Lock()
 	defer loginFailsMu.Unlock()
-	a := loginFails[ip]
+	now := time.Now()
+	a := loginFails[key]
 	// Reset after 1h of inactivity.
-	if time.Since(a.last) > time.Hour {
+	if now.Sub(a.last) > time.Hour {
 		a = loginAttempt{}
 	}
 	if a.count >= maxLoginAttempts {
-		return false
+		return false, true
+	}
+	if verify() {
+		delete(loginFails, key)
+		return true, false
 	}
 	a.count++
-	a.last = time.Now()
-	loginFails[ip] = a
-	return true
+	a.last = now
+	loginFails[key] = a
+	return false, false
 }
 
-// loginLocked reports whether ip has used up its login attempts, without
-// counting an attempt.
-func loginLocked(ip string) bool {
+// loginLocked reports whether key has used up its attempts, without counting
+// one.
+func loginLocked(key loginKey) bool {
 	loginFailsMu.Lock()
 	defer loginFailsMu.Unlock()
-	a := loginFails[ip]
+	a := loginFails[key]
 	return time.Since(a.last) <= time.Hour && a.count >= maxLoginAttempts
 }
 
-func clearLoginFail(ip string) {
+func clearLoginFail(key loginKey) {
 	loginFailsMu.Lock()
 	defer loginFailsMu.Unlock()
-	delete(loginFails, ip)
+	delete(loginFails, key)
 }
 
 // ── Upload rate limiting ──────────────────────────────────────────────────────
@@ -797,16 +808,20 @@ func validateUploadToken(tok string) (string, bool) {
 // checkUploadToken validates an upload token under the login rate limit. On
 // failure it writes the error response (401 or 429) and returns false.
 func checkUploadToken(w http.ResponseWriter, ip, tok string) (string, bool) {
-	if !allowLoginAttempt(ip) {
+	var id string
+	valid, limited := tryLogin(loginKey{"upload", ip}, func() bool {
+		var ok bool
+		id, ok = validateUploadToken(tok)
+		return ok
+	})
+	if limited {
 		plainErr(w, http.StatusTooManyRequests, "Too many failed attempts")
 		return "", false
 	}
-	id, ok := validateUploadToken(tok)
-	if !ok {
+	if !valid {
 		plainErr(w, http.StatusUnauthorized, "Unauthorized")
 		return "", false
 	}
-	clearLoginFail(ip)
 	return id, true
 }
 
@@ -844,7 +859,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 			}
 			usedTokenID = id
 		} else {
-			if loginLocked(ip) {
+			if loginLocked(loginKey{"upload", ip}) {
 				plainErr(w, http.StatusTooManyRequests, "Too many failed attempts")
 				return
 			}
@@ -1831,18 +1846,20 @@ func handleAdmin(w http.ResponseWriter, r *http.Request) {
 		action := r.FormValue("action")
 
 		if !isAdmin(r) {
-			ip := clientIP(r)
-			if !allowLoginAttempt(ip) {
+			pw := r.FormValue("password")
+			valid, limited := tryLogin(loginKey{"admin", clientIP(r)}, func() bool {
+				return cfgAdminPassword != "" && secureEqual(pw, cfgAdminPassword)
+			})
+			if limited {
 				plainErr(w, http.StatusTooManyRequests, "Too many login attempts")
 				return
 			}
-			pw := r.FormValue("password")
-			if cfgAdminPassword == "" || !secureEqual(pw, cfgAdminPassword) {
+			if !valid {
+				w.WriteHeader(http.StatusUnauthorized)
 				data.ErrMsg = "Wrong password"
 				adminTpl.Execute(w, data)
 				return
 			}
-			clearLoginFail(ip)
 			tok := newSession("admin", "")
 			http.SetCookie(w, &http.Cookie{
 				Name:     "drop_session",
@@ -2558,17 +2575,19 @@ func handleFavicon(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleTokenLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
-	if !allowLoginAttempt(ip) {
+	tok := r.FormValue("token")
+	valid, limited := tryLogin(loginKey{"upload", clientIP(r)}, func() bool {
+		_, ok := validateUploadToken(tok)
+		return ok
+	})
+	if limited {
 		plainErr(w, http.StatusTooManyRequests, "Too many login attempts")
 		return
 	}
-	tok := r.FormValue("token")
-	if _, ok := validateUploadToken(tok); !ok {
+	if !valid {
 		http.Redirect(w, r, "/?err=badtoken", http.StatusSeeOther)
 		return
 	}
-	clearLoginFail(ip)
 	sess := newSession("upload", tok)
 	http.SetCookie(w, &http.Cookie{
 		Name:     "drop_session",
