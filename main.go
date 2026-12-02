@@ -1361,29 +1361,58 @@ const (
 	diskLowWatermark  = 80 // eviction target (%); gap prevents thrashing
 )
 
-func diskUsagePct() (float64, error) {
+// diskStat returns the size of the volume holding storePath and the bytes in
+// use on it; a variable so tests can fake disk pressure.
+var diskStat = func() (total, used uint64, err error) {
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(storePath, &stat); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	if stat.Blocks == 0 {
-		return 0, nil
-	}
-	total := stat.Blocks * uint64(stat.Bsize)
+	total = stat.Blocks * uint64(stat.Bsize)
 	avail := stat.Bavail * uint64(stat.Bsize) // Bavail = unprivileged free space
-	return float64(total-avail) / float64(total) * 100, nil
+	return total, total - avail, nil
 }
 
-// evictOldest deletes oldest files until disk usage drops below diskLowWatermark.
+func diskUsagePct() (float64, error) {
+	total, used, err := diskStat()
+	if err != nil || total == 0 {
+		return 0, err
+	}
+	return float64(used) / float64(total) * 100, nil
+}
+
+// evictOldest deletes oldest files until disk usage drops below
+// diskLowWatermark. Other data on the volume can make that target
+// unreachable; then it only evicts down to diskHighWatermark, and if not even
+// that is reachable it deletes nothing, rather than wiping every upload for
+// pressure the uploads did not cause.
 func evictOldest() int {
 	files := readStoreFiles()
+	total, used, err := diskStat()
+	if err != nil || total == 0 {
+		return 0
+	}
+	var stored uint64
+	for _, f := range files {
+		stored += uint64(f.size)
+	}
+	other := used - min(stored, used)
+	target := total / 100 * diskLowWatermark
+	if other >= target {
+		target = total / 100 * diskHighWatermark
+	}
+	if other >= target {
+		log.Printf("cleaner: uploads use %s; deleting them all would not bring the disk under %d%%, so none were evicted",
+			fmtSize(int64(stored)), diskHighWatermark)
+		return 0
+	}
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].mtime.Before(files[j].mtime)
 	})
 	n := 0
 	for _, f := range files {
-		pct, err := diskUsagePct()
-		if err != nil || pct < float64(diskLowWatermark) {
+		_, used, err := diskStat()
+		if err != nil || used < target {
 			break
 		}
 		if err := removeStored(f.name); err == nil {

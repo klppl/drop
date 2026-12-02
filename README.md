@@ -276,7 +276,7 @@ With the defaults (`MIN_FILE_AGE=3`, `MAX_FILE_AGE=30`, `MAX_FILESIZE=256`):
 
 An uploader can ask for a shorter life with `expires`, never a longer one.
 
-Expired files are purged hourly by a background job in the server, and also on access. If disk usage goes over 90 %, the oldest files are evicted until it is below 80 %. You can also trigger a purge manually:
+Expired files are purged at startup and then hourly by a background job in the server, and also on access. If disk usage goes over 90 %, the oldest files are evicted until it is below 80 %. If other data on the volume keeps it above 80 % anyway, eviction stops at 90 %, and if deleting every upload would not get it under 90 %, nothing is evicted. You can also trigger a purge manually:
 
 ```bash
 docker compose exec drop /app/drop purge

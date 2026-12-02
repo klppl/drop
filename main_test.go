@@ -375,10 +375,24 @@ func TestClientIP(t *testing.T) {
 	}
 }
 
+// resetUploadRate forgets ip's upload counter now and after the test, so
+// rate-limit tests also pass with -count > 1.
+func resetUploadRate(t *testing.T, ip string) {
+	t.Helper()
+	reset := func() {
+		uploadRateMu.Lock()
+		delete(uploadRates, ip)
+		uploadRateMu.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
 func TestRateLimitAnonymousOnly(t *testing.T) {
 	old := cfgUploadRate
 	cfgUploadRate = 2
 	t.Cleanup(func() { cfgUploadRate = old })
+	resetUploadRate(t, "203.0.113.9")
 	ip := map[string]string{"X-Real-IP": "203.0.113.9"}
 
 	setAuth(t, "")
@@ -759,6 +773,7 @@ func TestAnonymousRateLimitBeforeParse(t *testing.T) {
 	cfgUploadRate = 1
 	t.Cleanup(func() { cfgUploadRate = old })
 	const ip = "203.0.113.53"
+	resetUploadRate(t, ip)
 	storedName(t, doUpload(t, upload{name: "r.txt", data: []byte("x"), headers: map[string]string{"X-Real-IP": ip}}))
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("garbage"))
 	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
@@ -808,6 +823,7 @@ func TestSanitizeLogFieldTruncates(t *testing.T) {
 
 func TestCleanOnce(t *testing.T) {
 	setAuth(t, "")
+	fakeDisk(t, 1<<40, 0) // no disk pressure, whatever the host's disk holds
 	name := storedName(t, mediaUpload(t, upload{name: "c.txt", data: []byte("x"), fields: map[string]string{"expires": "10m"}}))
 	m := loadMeta(name)
 	m.Expires = time.Now().Add(-time.Second).Unix()
@@ -823,4 +839,77 @@ func TestCleanOnce(t *testing.T) {
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 		t.Fatal("cleanOnce kept orphan metadata")
 	}
+}
+
+// fakeDisk makes diskStat report a volume of total bytes holding other plus
+// the files currently in storePath.
+func fakeDisk(t *testing.T, total, other uint64) {
+	t.Helper()
+	old := diskStat
+	diskStat = func() (uint64, uint64, error) {
+		used := other
+		for _, f := range readStoreFiles() {
+			used += uint64(f.size)
+		}
+		return total, used, nil
+	}
+	t.Cleanup(func() { diskStat = old })
+}
+
+func clearStore(t *testing.T) {
+	t.Helper()
+	for _, f := range readStoreFiles() {
+		removeStored(f.name)
+	}
+}
+
+func TestEvictOldest(t *testing.T) {
+	setAuth(t, "")
+	stage := func() []string {
+		clearStore(t)
+		var names []string
+		for i := 0; i < 4; i++ {
+			names = append(names, storedName(t, mediaUpload(t, upload{name: "e.txt", data: bytes.Repeat([]byte("x"), 100)})))
+			// Distinct mtimes so the eviction order is defined.
+			ts := time.Now().Add(time.Duration(i-10) * time.Hour)
+			os.Chtimes(storePath+names[i], ts, ts)
+		}
+		return names
+	}
+	wantGone := func(names []string, n int) {
+		t.Helper()
+		for i, name := range names {
+			_, err := os.Stat(storePath + name)
+			if gone := os.IsNotExist(err); gone != (i < n) {
+				t.Fatalf("file %d (oldest first): gone = %v, want %v", i, gone, i < n)
+			}
+		}
+	}
+	t.Cleanup(func() { clearStore(t) })
+
+	// Uploads cause the pressure: 550 other + 400 uploads = 95%. Evict the
+	// oldest until under 80%, which takes two files.
+	names := stage()
+	fakeDisk(t, 1000, 550)
+	if n := evictOldest(); n != 2 {
+		t.Fatalf("evicted %d files, want 2", n)
+	}
+	wantGone(names, 2)
+
+	// Other data alone is 3350 of 4000 (84%), so 80% is out of reach: evict
+	// only until under 90% (3600), which takes two files.
+	names = stage()
+	fakeDisk(t, 4000, 3350)
+	if n := evictOldest(); n != 2 {
+		t.Fatalf("evicted %d files, want 2", n)
+	}
+	wantGone(names, 2)
+
+	// Other data alone is 95%: deleting every upload cannot help, so keep them.
+	names = stage()
+	fakeDisk(t, 4000, 3800)
+	if n := evictOldest(); n != 0 {
+		t.Fatalf("evicted %d files when uploads were not the cause", n)
+	}
+	wantGone(names, 0)
 }

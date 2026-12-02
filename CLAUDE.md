@@ -49,7 +49,7 @@ All code lives in a single file: `main.go` (tests in `main_test.go`). The binary
 - `GET /?sharex` / `GET /?hupl` → `serveShareX` / `serveHupl` — download pre-filled uploader config files (token baked in only for logged-in sessions; upload sessions always get their own token)
 
 **Background goroutines:**
-- `startCleaner` (hourly): expiry purge via `purgeDecay` (retention formula or the uploader's earlier `expires`), `sweepMeta` (orphan metadata, stale burn files), disk-pressure eviction (`evictOldest`) if disk > 90%
+- `startCleaner` runs `cleanOnce` at startup and hourly: expiry purge via `purgeDecay` (retention formula or the uploader's earlier `expires`), `sweepMeta` (orphan metadata, stale burn files), disk-pressure eviction (`evictOldest`) if disk > 90%. Eviction targets 80%, or only 90% when other data on the volume makes 80% unreachable, and evicts nothing if deleting every upload would not get under 90%
 - Session/login-fail janitor (every 30 min)
 
 **Storage:**
