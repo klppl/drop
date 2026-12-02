@@ -40,9 +40,9 @@ Tests live in `main_test.go` and drive the real handler from `newMux()` against 
 All code lives in a single file: `main.go` (tests in `main_test.go`). The binary runs as an HTTP server (default port 8080) behind nginx.
 
 **Request flow:**
-- `POST /` (multipart) → `handleUpload` — authenticates, validates extension + MIME, re-encodes raster images (strips EXIF), creates `/data/files/<id>.<ext>` with `O_EXCL`, writes `/data/meta/<name>.json`, logs to `/data/uploads.log`. Optional fields: `id_length`, `expires`, `burn`. Response headers: `X-Delete-Token`, `X-Expires`
+- `POST /` (multipart) → `handleUpload` — authenticates, validates the extension and checks known file signatures, re-encodes JPEG/PNG/GIF to strip EXIF, creates `/data/files/<id>.<ext>` with `O_EXCL`, writes `/data/meta/<name>.json`, logs to `/data/uploads.log`. Optional fields: `id_length`, `expires`, `burn`. Response headers: `X-Delete-Token`, `X-Expires`
 - `POST /` (urlencoded) → `action=login` / `action=logout` for upload-token browser sessions (body capped at 64 KiB; multipart bodies must never be parsed here, before auth)
-- `GET|HEAD /f/<id>.<ext>` → `handleFiles` — serves files; only `jpg/jpeg/png/gif` are served inline, all others force download. Expired files 404 and are removed; burn files are claimed by atomic rename into `/data/burn/` on the first non-admin GET
+- `GET|HEAD /f/<id>.<ext>` → `handleFiles` — serves supported images, video, audio, and plain text inline with range support. Expired files return 404 and are removed. Burn files are full-file downloads claimed by atomic rename into `/data/burn/` on the first non-admin GET
 - `DELETE /f/<id>.<ext>` → `handleDelete` — requires `X-Delete-Token` matching the stored sha256 hash
 - `GET /healthz` → `handleHealth`
 - `GET|POST /admin` → `handleAdmin` — session-based admin panel (list/delete files, bulk purge, view log)
@@ -65,14 +65,15 @@ days = MIN_FILE_AGE + (MAX_FILE_AGE − MIN_FILE_AGE) × (1 − size ÷ MAX_FILE
 ```
 
 **Security properties to preserve:**
-- JPEG/PNG/GIF are decoded to pixels and re-encoded to strip EXIF and active content
-- Non-inline types (`pdf`, `webp`, `avif`, `heic`, `txt`, `md`, etc.) are forced to download — never rendered inline
+- JPEG/PNG/GIF are decoded to pixels and re-encoded to strip EXIF and active content. WebP and AVIF are stored as uploaded. Admin thumbnails are limited to re-encoded images
+- Inline responses use fixed content types, `nosniff`, `X-Frame-Options: DENY`, and a sandboxed CSP that blocks scripts, framing, base URLs, and form submissions. The CSP permits same-origin images for image viewers and same-origin media for audio and video players. Audio and video use `allow-same-origin` so Chrome's built-in player can fetch the file. All inline text is served as `text/plain; charset=utf-8`
+- PDF, HEIC, extensions outside the built-in inline list, and burn files are served as `application/octet-stream` attachments with `default-src 'none'; frame-ancestors 'none'; sandbox`
 - SVG, HTML, XML are intentionally not in the allowlist (XSS risk)
 - Upload token auth checked via `Authorization: Bearer` header, `X-Upload-Token` header, or form field
 - Admin password compared with `subtle.ConstantTimeCompare`; login rate-limited per IP (10 attempts/hour)
 - `X-Real-IP` (set by nginx from `$remote_addr`) is trusted over `X-Forwarded-For` (client-controlled)
 - Decompression-bomb guard: image dimensions checked via `image.DecodeConfig` before full decode (50 MP cap); GIF frames summed by `gifTotalPixels` (200 MP cap)
-- Images that fail to decode are rejected (never stored raw)
+- JPEG/PNG/GIF uploads that fail to decode are rejected
 - ShareX/Hupl configs only embed a token for logged-in sessions; anonymous downloads (auth off) get none
 - Upload sessions keep their token in memory only, and die when it is revoked
 - Rate limits key on `clientIP`, which strips the port from `RemoteAddr`

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -418,5 +419,254 @@ func TestSaveJSONPermissions(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0600 {
 		t.Fatalf("mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+// ── Inline media viewing ──────────────────────────────────────────────────────
+
+// Realistic leading bytes for media containers.
+var (
+	mp4Magic = append([]byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 2, 0,
+		'i', 's', 'o', 'm', 'i', 's', 'o', '2', 0, 0, 0, 8, 'f', 'r', 'e', 'e'}, bytes.Repeat([]byte{0x42}, 2048)...)
+	webmMagic = append([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01,
+		0x42, 0xF2, 0x81, 0x04, 0x42, 0xF3, 0x81, 0x08, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}, bytes.Repeat([]byte{0}, 512)...)
+	mp3Magic = append([]byte{'I', 'D', '3', 0x04, 0, 0, 0, 0, 0, 0}, append([]byte{0xFF, 0xFB, 0x90, 0x64}, bytes.Repeat([]byte{0}, 512)...)...)
+)
+
+const inlineCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'"
+
+// mediaUpload uploads without tripping the anonymous rate limit shared by all tests.
+func mediaUpload(t *testing.T, u upload) *httptest.ResponseRecorder {
+	t.Helper()
+	old := cfgUploadRate
+	cfgUploadRate = 0
+	t.Cleanup(func() { cfgUploadRate = old })
+	return doUpload(t, u)
+}
+
+func wantInline(t *testing.T, r *httptest.ResponseRecorder, name, ctype string) {
+	t.Helper()
+	if r.Code != http.StatusOK && r.Code != http.StatusPartialContent {
+		t.Fatalf("%s: got %d", name, r.Code)
+	}
+	if got := r.Header().Get("Content-Type"); got != ctype {
+		t.Errorf("%s: Content-Type = %q, want %q", name, got, ctype)
+	}
+	if got := r.Header().Get("Content-Disposition"); got != `inline; filename="`+name+`"` {
+		t.Errorf("%s: Content-Disposition = %q, want inline with filename", name, got)
+	}
+	wantCSP := inlineCSP
+	switch {
+	case strings.HasPrefix(ctype, "image/"):
+		wantCSP += "; img-src 'self'; sandbox"
+	case strings.HasPrefix(ctype, "video/"), strings.HasPrefix(ctype, "audio/"):
+		wantCSP += "; media-src 'self'; sandbox allow-same-origin"
+	default:
+		wantCSP += "; sandbox"
+	}
+	if got := r.Header().Get("Content-Security-Policy"); got != wantCSP {
+		t.Errorf("%s: CSP = %q, want %q", name, got, wantCSP)
+	}
+	if r.Header().Get("X-Content-Type-Options") != "nosniff" || r.Header().Get("X-Frame-Options") != "DENY" {
+		t.Errorf("%s: missing nosniff or X-Frame-Options DENY", name)
+	}
+}
+
+func wantAttachment(t *testing.T, r *httptest.ResponseRecorder, name string) {
+	t.Helper()
+	if got := r.Header().Get("Content-Type"); got != "application/octet-stream" {
+		t.Errorf("%s: Content-Type = %q, want application/octet-stream", name, got)
+	}
+	if got := r.Header().Get("Content-Disposition"); got != `attachment; filename="`+name+`"` {
+		t.Errorf("%s: Content-Disposition = %q, want attachment", name, got)
+	}
+	const wantCSP = "default-src 'none'; frame-ancestors 'none'; sandbox"
+	if got := r.Header().Get("Content-Security-Policy"); got != wantCSP {
+		t.Errorf("%s: CSP = %q, want %q", name, got, wantCSP)
+	}
+	if r.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("%s: missing nosniff", name)
+	}
+}
+
+func TestMediaUploadsAccepted(t *testing.T) {
+	setAuth(t, "")
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{
+		{"clip.mp4", mp4Magic}, {"clip.m4v", mp4Magic}, {"clip.mov", mp4Magic}, {"song.m4a", mp4Magic},
+		{"clip.webm", webmMagic}, {"song.mp3", mp3Magic},
+		{"untagged.mp3", mp3Magic[10:]},
+	} {
+		storedName(t, mediaUpload(t, upload{name: c.name, data: c.data}))
+	}
+	for _, atom := range []string{"moov", "mdat", "wide", "free", "skip"} {
+		legacy := []byte("\x00\x00\x00\x08" + atom)
+		storedName(t, mediaUpload(t, upload{name: "legacy.mov", data: legacy}))
+		if rec := mediaUpload(t, upload{name: "legacy.mp4", data: legacy}); rec.Code != http.StatusBadRequest {
+			t.Errorf("legacy atom %s as MP4: got %d, want 400", atom, rec.Code)
+		}
+	}
+	for _, ext := range []string{"mp4", "heic", "flac"} {
+		rec := mediaUpload(t, upload{name: "fake." + ext, data: []byte("<html><p>Plain HTML fixture</p></html>")})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("HTML as .%s: got %d, want 400", ext, rec.Code)
+		}
+	}
+	// MIME validation still applies to the new types.
+	if rec := mediaUpload(t, upload{name: "fake.webm", data: []byte("plain text, not a video")}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("text as .webm: got %d, want 400", rec.Code)
+	}
+	if rec := mediaUpload(t, upload{name: "fake.mp3", data: []byte("plain text, not audio")}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("text as .mp3: got %d, want 400", rec.Code)
+	}
+}
+
+func TestAdditionalTypesServedInline(t *testing.T) {
+	setAuth(t, "")
+	for _, tc := range []struct {
+		ext, contentType, header string
+	}{
+		{"ogg", "audio/ogg", "OggS\x00\x02"},
+		{"opus", "audio/ogg", "OggS\x00\x02"},
+		{"wav", "audio/wav", "RIFF\x24\x00\x00\x00WAVEfmt "},
+		{"flac", "audio/flac", "fLaC\x80\x00\x00\x22"},
+		{"webp", "image/webp", "RIFF\x0c\x00\x00\x00WEBPVP8 "},
+		{"avif", "image/avif", "\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1"},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			name := storedName(t, mediaUpload(t, upload{name: "sample." + tc.ext, data: []byte(tc.header)}))
+			response := do(http.MethodGet, "/f/"+name, nil, "")
+			wantInline(t, response, name, tc.contentType)
+			if response.Body.String() != tc.header {
+				t.Error("stored bytes changed")
+			}
+			if tc.ext == "webp" || tc.ext == "avif" {
+				rows, _, _ := listFiles()
+				for _, row := range rows {
+					if row.Name == name && row.IsImage {
+						t.Errorf("%s is shown as an admin thumbnail", name)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestFileServingNeverEnablesScripts(t *testing.T) {
+	for ext, contentType := range inlineTypes {
+		for _, unsafe := range []string{"html", "svg", "xml", "javascript"} {
+			if strings.Contains(strings.ToLower(contentType), unsafe) {
+				t.Errorf(".%s has active inline type %q", ext, contentType)
+			}
+		}
+	}
+	for _, ext := range append(getAllowedExts(), "other") {
+		name := "header-check." + ext
+		if err := os.WriteFile(storePath+name, []byte("<html>Stored test fixture</html>"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(storePath + name) })
+		response := do(http.MethodGet, "/f/"+name, nil, "")
+		if contentType, ok := inlineTypes[ext]; ok {
+			wantInline(t, response, name, contentType)
+		} else {
+			wantAttachment(t, response, name)
+		}
+		if csp := response.Header().Get("Content-Security-Policy"); strings.Contains(strings.ToLower(csp), "allow-scripts") {
+			t.Errorf(".%s enables scripts with CSP %q", ext, csp)
+		}
+	}
+}
+
+func TestVideoServedInline(t *testing.T) {
+	setAuth(t, "")
+	name := storedName(t, mediaUpload(t, upload{name: "v.mp4", data: mp4Magic}))
+	wantInline(t, do(http.MethodGet, "/f/"+name, nil, ""), name, "video/mp4")
+	wantInline(t, do(http.MethodHead, "/f/"+name, nil, ""), name, "video/mp4")
+
+	// Seeking: range requests return 206 with the requested slice.
+	r := do(http.MethodGet, "/f/"+name, map[string]string{"Range": "bytes=4-7"}, "")
+	if r.Code != http.StatusPartialContent || r.Body.String() != "ftyp" {
+		t.Fatalf("range: got %d %q, want 206 \"ftyp\"", r.Code, r.Body.String())
+	}
+	if got := r.Header().Get("Content-Range"); got != "bytes 4-7/"+strconv.Itoa(len(mp4Magic)) {
+		t.Errorf("Content-Range = %q", got)
+	}
+	wantInline(t, r, name, "video/mp4")
+
+	for ext, ctype := range map[string]string{"webm": "video/webm", "mp3": "audio/mpeg", "mov": "video/quicktime", "m4a": "audio/mp4"} {
+		data := mp4Magic
+		switch ext {
+		case "webm":
+			data = webmMagic
+		case "mp3":
+			data = mp3Magic
+		}
+		n := storedName(t, mediaUpload(t, upload{name: "m." + ext, data: data}))
+		wantInline(t, do(http.MethodGet, "/f/"+n, nil, ""), n, ctype)
+	}
+}
+
+func TestTextServedAsPlain(t *testing.T) {
+	setAuth(t, "")
+	html := []byte("<!DOCTYPE html><html><body><script>alert(1)</script></body></html>")
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{
+		{"a.txt", html}, {"a.md", append([]byte("# hi\n"), html...)},
+		{"a.json", []byte(`{"x":"<script>alert(1)</script>"}`)}, {"a.csv", []byte("a,b\n1,<script>\n")},
+		{"a.log", []byte("line one\n")},
+	} {
+		n := storedName(t, mediaUpload(t, upload{name: c.name, data: c.data}))
+		r := do(http.MethodGet, "/f/"+n, nil, "")
+		wantInline(t, r, n, "text/plain; charset=utf-8")
+		if !bytes.Equal(r.Body.Bytes(), c.data) {
+			t.Errorf("%s: body altered", c.name)
+		}
+	}
+}
+
+func TestPNGStillInline(t *testing.T) {
+	setAuth(t, "")
+	n := storedName(t, mediaUpload(t, upload{name: "i.png", data: pngBytes(4, 4)}))
+	wantInline(t, do(http.MethodGet, "/f/"+n, nil, ""), n, "image/png")
+}
+
+func TestPDFStillAttachment(t *testing.T) {
+	setAuth(t, "")
+	n := storedName(t, mediaUpload(t, upload{name: "d.pdf", data: []byte("%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n")}))
+	wantAttachment(t, do(http.MethodGet, "/f/"+n, nil, ""), n)
+}
+
+func TestBurnVideoIsAttachment(t *testing.T) {
+	setAuth(t, "")
+	for header, value := range map[string]string{
+		"If-Match":            `"absent"`,
+		"If-Unmodified-Since": time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat),
+		"If-None-Match":       "*",
+		"If-Modified-Since":   time.Now().Add(time.Hour).UTC().Format(http.TimeFormat),
+	} {
+		t.Run(header, func(t *testing.T) {
+			n := storedName(t, mediaUpload(t, upload{name: "b.mp4", data: mp4Magic, fields: map[string]string{"burn": "1"}}))
+			h := do(http.MethodHead, "/f/"+n, nil, "")
+			wantAttachment(t, h, n)
+			if got := h.Header().Get("Accept-Ranges"); got != "none" {
+				t.Errorf("HEAD Accept-Ranges = %q, want none", got)
+			}
+			r := do(http.MethodGet, "/f/"+n, map[string]string{"Range": "bytes=0-99", header: value}, "")
+			if r.Code != http.StatusOK || !bytes.Equal(r.Body.Bytes(), mp4Magic) {
+				t.Fatalf("first GET: got %d (%d bytes), want 200 full body", r.Code, r.Body.Len())
+			}
+			wantAttachment(t, r, n)
+			if got := r.Header().Get("Accept-Ranges"); got != "none" {
+				t.Errorf("GET Accept-Ranges = %q, want none", got)
+			}
+			if r := do(http.MethodGet, "/f/"+n, nil, ""); r.Code != http.StatusNotFound {
+				t.Fatalf("second GET: got %d, want 404", r.Code)
+			}
+		})
 	}
 }
