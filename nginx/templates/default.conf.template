@@ -13,11 +13,13 @@ server {
 
     # Disable request buffering: nginx streams the body directly to the Go
     # backend. Go's MaxBytesReader then enforces the limit immediately without
-    # nginx writing the whole body to a temp file first.
+    # nginx writing the whole body to a temp file first. Use HTTP/1.1 upstream
+    # so this also works for chunked client requests.
     proxy_request_buffering off;
 
     location / {
         proxy_pass         http://drop:8080;
+        proxy_http_version 1.1;
         proxy_set_header   Host              $host;
         proxy_set_header   X-Real-IP         $remote_addr;
         proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
