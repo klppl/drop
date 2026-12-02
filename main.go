@@ -863,7 +863,12 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		plainErr(w, http.StatusBadRequest, "Bad request: "+err.Error())
+		var limitErr *http.MaxBytesError
+		if errors.As(err, &limitErr) {
+			plainErr(w, http.StatusRequestEntityTooLarge, "Upload request exceeds the body size limit")
+		} else {
+			plainErr(w, http.StatusBadRequest, "Bad request: "+err.Error())
+		}
 		return
 	}
 

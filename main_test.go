@@ -164,6 +164,22 @@ func TestNonMultipartPostRejected(t *testing.T) {
 	}
 }
 
+func TestUploadSizeLimitsReturn413(t *testing.T) {
+	setAuth(t, "size-test-token")
+	old := cfgMaxFilesizeMiB
+	cfgMaxFilesizeMiB = 1
+	t.Cleanup(func() { cfgMaxFilesizeMiB = old })
+	for _, sizeMiB := range []int{2, 4} {
+		rec := doUpload(t, upload{
+			name: "large.txt", data: bytes.Repeat([]byte("x"), sizeMiB<<20),
+			headers: map[string]string{"X-Upload-Token": cfgUploadToken},
+		})
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%d MiB upload: status = %d, want 413", sizeMiB, rec.Code)
+		}
+	}
+}
+
 func TestIndexShowsSessionToken(t *testing.T) {
 	setAuth(t, "master")
 
