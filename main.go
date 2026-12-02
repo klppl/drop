@@ -458,28 +458,25 @@ var (
 	loginFails   = map[string]loginAttempt{}
 )
 
-func checkLoginRateLimit(ip string) bool {
-	loginFailsMu.Lock()
-	defer loginFailsMu.Unlock()
-	a, ok := loginFails[ip]
-	if !ok {
-		return true
-	}
-	// Reset after 1h of inactivity.
-	if time.Since(a.last) > time.Hour {
-		delete(loginFails, ip)
-		return true
-	}
-	return a.count < maxLoginAttempts
-}
-
-func recordLoginFail(ip string) {
+// allowLoginAttempt reserves one login attempt for ip and reports whether it
+// is allowed. Checking and counting happen under one lock so parallel requests
+// cannot all pass the check before any failure is recorded. A successful
+// login calls clearLoginFail, so only failures stay counted.
+func allowLoginAttempt(ip string) bool {
 	loginFailsMu.Lock()
 	defer loginFailsMu.Unlock()
 	a := loginFails[ip]
+	// Reset after 1h of inactivity.
+	if time.Since(a.last) > time.Hour {
+		a = loginAttempt{}
+	}
+	if a.count >= maxLoginAttempts {
+		return false
+	}
 	a.count++
 	a.last = time.Now()
 	loginFails[ip] = a
+	return true
 }
 
 func clearLoginFail(ip string) {
@@ -1748,13 +1745,12 @@ func handleAdmin(w http.ResponseWriter, r *http.Request) {
 
 		if !isAdmin(r) {
 			ip := clientIP(r)
-			if !checkLoginRateLimit(ip) {
+			if !allowLoginAttempt(ip) {
 				plainErr(w, http.StatusTooManyRequests, "Too many login attempts")
 				return
 			}
 			pw := r.FormValue("password")
 			if cfgAdminPassword == "" || !secureEqual(pw, cfgAdminPassword) {
-				recordLoginFail(ip)
 				data.ErrMsg = "Wrong password"
 				adminTpl.Execute(w, data)
 				return
@@ -2447,13 +2443,12 @@ func handleFavicon(w http.ResponseWriter, r *http.Request) {
 
 func handleTokenLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
-	if !checkLoginRateLimit(ip) {
+	if !allowLoginAttempt(ip) {
 		plainErr(w, http.StatusTooManyRequests, "Too many login attempts")
 		return
 	}
 	tok := r.FormValue("token")
 	if _, ok := validateUploadToken(tok); !ok {
-		recordLoginFail(ip)
 		http.Redirect(w, r, "/?err=badtoken", http.StatusSeeOther)
 		return
 	}

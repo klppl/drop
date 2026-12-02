@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -668,5 +670,40 @@ func TestBurnVideoIsAttachment(t *testing.T) {
 				t.Fatalf("second GET: got %d, want 404", r.Code)
 			}
 		})
+	}
+}
+
+// ── Hardening ─────────────────────────────────────────────────────────────────
+
+func adminLogin(ip, pw string) int {
+	form := url.Values{"password": {pw}}
+	req := httptest.NewRequest(http.MethodPost, "/admin", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Real-IP", ip)
+	rec := httptest.NewRecorder()
+	testHandler.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+func TestLoginRateLimitParallel(t *testing.T) {
+	const ip = "203.0.113.50"
+	t.Cleanup(func() { clearLoginFail(ip) })
+	var wg sync.WaitGroup
+	var allowed atomic.Int32
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if adminLogin(ip, "wrong") != http.StatusTooManyRequests {
+				allowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := allowed.Load(); n > maxLoginAttempts {
+		t.Fatalf("%d parallel attempts got through, want at most %d", n, maxLoginAttempts)
+	}
+	if code := adminLogin(ip, "adminpw"); code != http.StatusTooManyRequests {
+		t.Fatalf("correct password after lockout: got %d, want 429", code)
 	}
 }
