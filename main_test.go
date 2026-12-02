@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
@@ -19,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var testHandler http.Handler
@@ -765,5 +767,41 @@ func TestAnonymousRateLimitBeforeParse(t *testing.T) {
 	testHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("over-limit upload: got %d, want 429 before the body is parsed", rec.Code)
+	}
+}
+
+func TestTailLogShowsNewestLines(t *testing.T) {
+	old := logPath
+	logPath = filepath.Join(t.TempDir(), "uploads.log")
+	t.Cleanup(func() { logPath = old })
+	if got := tailLog(5); got != "(no log yet)" {
+		t.Fatalf("missing log: got %q", got)
+	}
+	var b strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&b, "old-%d\n", i)
+	}
+	// A line longer than bufio.Scanner's 64 KiB limit used to stop the read
+	// here, so the panel showed stale entries instead of the newest ones.
+	b.WriteString(strings.Repeat("x", 100<<10) + "\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&b, "new-%d\n", i)
+	}
+	if err := os.WriteFile(logPath, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(tailLog(200), "\n")
+	if len(lines) != 200 || lines[0] != "new-100" || lines[199] != "new-299" {
+		t.Fatalf("got %d lines, first %q, last %q", len(lines), lines[0], lines[len(lines)-1])
+	}
+}
+
+func TestSanitizeLogFieldTruncates(t *testing.T) {
+	got := sanitizeLogField(strings.Repeat("é", 300) + "\tx")
+	if len(got) > maxLogFieldLen || !utf8.ValidString(got) {
+		t.Fatalf("len %d, valid %v", len(got), utf8.ValidString(got))
+	}
+	if sanitizeLogField("a\tb\nc") != "a b c" {
+		t.Fatal("control characters not replaced")
 	}
 }

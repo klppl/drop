@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -1189,14 +1190,22 @@ func openLogWriter() {
 
 // sanitizeLogField strips characters that would corrupt the TSV log or allow
 // log injection: newlines, carriage returns, tabs, and null bytes.
+// Long fields are cut to maxLogFieldLen bytes so one entry cannot swamp the
+// log.
 func sanitizeLogField(s string) string {
-	return strings.Map(func(r rune) rune {
+	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' || r == '\x00' {
 			return ' '
 		}
 		return r
 	}, s)
+	if len(s) > maxLogFieldLen {
+		s = strings.ToValidUTF8(s[:maxLogFieldLen], "")
+	}
+	return s
 }
+
+const maxLogFieldLen = 255
 
 func appendLog(r *http.Request, size int64, origName, stored string) {
 	logWriterMu.Lock()
@@ -1942,17 +1951,36 @@ func listFiles() ([]adminFileRow, int, string) {
 	return rows, len(all), fmtSize(totalSize)
 }
 
+// tailLogBytes bounds how much of the end of uploads.log tailLog reads; the
+// log is never rotated, so reading all of it would grow without limit.
+const tailLogBytes = 256 << 10
+
+// tailLog returns the last n lines of the upload log.
 func tailLog(n int) string {
 	f, err := os.Open(logPath)
 	if err != nil {
 		return "(no log yet)"
 	}
 	defer f.Close()
-	var lines []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
+	fi, err := f.Stat()
+	if err != nil {
+		return "(no log yet)"
 	}
+	off := fi.Size() - tailLogBytes
+	if off < 0 {
+		off = 0
+	}
+	b, err := io.ReadAll(io.NewSectionReader(f, off, fi.Size()-off))
+	if err != nil {
+		return "(could not read log)"
+	}
+	if off > 0 {
+		// Drop the partial line the window starts in.
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		}
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
