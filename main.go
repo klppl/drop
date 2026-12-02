@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,15 +113,12 @@ func loadJSON(path string, dest any) bool {
 
 // saveJSON writes data as indented JSON to path, atomically and owner-only
 // (tokens.json holds secrets).
-func saveJSON(path string, data any) {
+func saveJSON(path string, data any) error {
 	b, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
-		log.Printf("failed to marshal JSON for %s: %v", path, err)
-		return
+		return err
 	}
-	if err := writeFileAtomic(path, b, 0600); err != nil {
-		log.Printf("failed to save %s: %v", path, err)
-	}
+	return writeFileAtomic(path, b, 0600)
 }
 
 // writeFileAtomic writes to a temp file in the same directory, then renames it
@@ -197,7 +195,9 @@ func saveAllowedExtsLocked() {
 		exts = append(exts, k)
 	}
 	sort.Strings(exts)
-	saveJSON(extConfigPath, exts)
+	if err := saveJSON(extConfigPath, exts); err != nil {
+		log.Printf("failed to save %s: %v", extConfigPath, err)
+	}
 }
 
 // loadAllowedExts loads extensions from disk if the config file exists.
@@ -245,11 +245,6 @@ func loadAppTokens() {
 	appTokensMu.Unlock()
 }
 
-// saveAppTokensLocked writes app tokens to disk. Caller must hold appTokensMu.
-func saveAppTokensLocked() {
-	saveJSON(tokenConfigPath, appTokens)
-}
-
 func hasAppTokens() bool {
 	appTokensMu.RLock()
 	defer appTokensMu.RUnlock()
@@ -275,7 +270,9 @@ func recordAppTokenUsage(id string, size int64) {
 			appTokens[i].Uploads++
 			appTokens[i].TotalBytes += size
 			appTokens[i].LastUsed = time.Now().UTC().Format(time.RFC3339)
-			saveAppTokensLocked()
+			if err := saveJSON(tokenConfigPath, appTokens); err != nil {
+				log.Printf("failed to save %s: %v", tokenConfigPath, err)
+			}
 			return
 		}
 	}
@@ -300,7 +297,7 @@ func getAppTokenByID(id string) (appToken, bool) {
 	return appToken{}, false
 }
 
-func generateAppToken(name string) appToken {
+func generateAppToken(name string) (appToken, error) {
 	t := appToken{
 		ID:      randID(8),
 		Name:    name,
@@ -308,23 +305,29 @@ func generateAppToken(name string) appToken {
 		Created: time.Now().UTC().Format(time.RFC3339),
 	}
 	appTokensMu.Lock()
-	appTokens = append(appTokens, t)
-	saveAppTokensLocked()
-	appTokensMu.Unlock()
-	return t
+	defer appTokensMu.Unlock()
+	next := append(appTokens, t)
+	if err := saveJSON(tokenConfigPath, next); err != nil {
+		return appToken{}, err
+	}
+	appTokens = next
+	return t, nil
 }
 
-func revokeAppToken(id string) bool {
+func revokeAppToken(id string) (bool, error) {
 	appTokensMu.Lock()
 	defer appTokensMu.Unlock()
 	for i, t := range appTokens {
 		if t.ID == id {
-			appTokens = append(appTokens[:i], appTokens[i+1:]...)
-			saveAppTokensLocked()
-			return true
+			next := slices.Delete(slices.Clone(appTokens), i, i+1)
+			if err := saveJSON(tokenConfigPath, next); err != nil {
+				return false, err
+			}
+			appTokens = next
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func adminTokenRows() []adminTokenRow {
@@ -1920,13 +1923,21 @@ func handleAdmin(w http.ResponseWriter, r *http.Request) {
 			if name == "" || len(name) > 32 {
 				data.ErrMsg = "Token label must be 1-32 characters"
 			} else {
-				t := generateAppToken(name)
-				data.NewToken = t.Token
-				data.Flash = fmt.Sprintf("Generated token %q", name)
+				if t, err := generateAppToken(name); err != nil {
+					log.Printf("failed to generate app token: %v", err)
+					data.ErrMsg = "Could not save new token"
+				} else {
+					data.NewToken = t.Token
+					data.Flash = fmt.Sprintf("Generated token %q", name)
+				}
 			}
 		case "revoke_token":
 			id := r.FormValue("token_id")
-			if revokeAppToken(id) {
+			revoked, err := revokeAppToken(id)
+			if err != nil {
+				log.Printf("failed to revoke app token: %v", err)
+				data.ErrMsg = "Could not revoke token"
+			} else if revoked {
 				data.Flash = "Token revoked"
 			} else {
 				data.ErrMsg = "Token not found"

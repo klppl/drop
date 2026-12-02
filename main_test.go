@@ -172,7 +172,10 @@ func TestIndexShowsSessionToken(t *testing.T) {
 		t.Fatal("anonymous index page leaks the upload token")
 	}
 
-	app := generateAppToken("test")
+	app, err := generateAppToken("test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { revokeAppToken(app.ID) })
 	sess := loginUpload(t, app.Token)
 	if body := do(http.MethodGet, "/", nil, sess).Body.String(); !strings.Contains(body, `data-tok="`+app.Token+`"`) {
@@ -180,7 +183,9 @@ func TestIndexShowsSessionToken(t *testing.T) {
 	}
 
 	// Revoking the token ends the session.
-	revokeAppToken(app.ID)
+	if revoked, err := revokeAppToken(app.ID); err != nil || !revoked {
+		t.Fatalf("revoke app token: revoked=%v err=%v", revoked, err)
+	}
 	if rec := doUpload(t, upload{name: "a.txt", data: []byte("x"), cookie: sess}); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked session upload: got %d, want 401", rec.Code)
 	}
@@ -192,7 +197,10 @@ func TestConfigTokens(t *testing.T) {
 		t.Fatalf("anonymous sharex with auth: got %d, want 401", rec.Code)
 	}
 
-	app := generateAppToken("cfg")
+	app, err := generateAppToken("cfg")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { revokeAppToken(app.ID) })
 	sess := loginUpload(t, app.Token)
 	for _, q := range []string{"/?sharex", "/?hupl", "/?hupl&token=other"} {
@@ -209,6 +217,50 @@ func TestConfigTokens(t *testing.T) {
 	cfgRequireAuth = false
 	if body := do(http.MethodGet, "/?sharex", nil, "").Body.String(); strings.Contains(body, "Authorization") {
 		t.Fatalf("anonymous config leaks a token: %s", body)
+	}
+}
+
+func TestAdminTokenChangesOnWriteFailure(t *testing.T) {
+	old := tokenConfigPath
+	dir := t.TempDir()
+	tokenConfigPath = filepath.Join(dir, "tokens.json")
+	app, err := generateAppToken("existing")
+	if err != nil {
+		tokenConfigPath = old
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		tokenConfigPath = filepath.Join(dir, "tokens.json")
+		revokeAppToken(app.ID)
+		tokenConfigPath = old
+	})
+	badPath := filepath.Join(dir, "missing", "tokens.json")
+	tokenConfigPath = badPath
+
+	session := newSession("admin", "")
+	t.Cleanup(func() { sessions.Delete(session) })
+	post := func(form url.Values) string {
+		req := httptest.NewRequest(http.MethodPost, "/admin", nil)
+		req.AddCookie(&http.Cookie{Name: "drop_session", Value: session})
+		form.Set("csrf", csrfToken(req))
+		req = httptest.NewRequest(http.MethodPost, "/admin", strings.NewReader(form.Encode()))
+		req.AddCookie(&http.Cookie{Name: "drop_session", Value: session})
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		testHandler.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+	initial := len(getAppTokens())
+	body := post(url.Values{"action": {"gen_token"}, "token_name": {"unsaved"}})
+	if !strings.Contains(body, "Could not save new token") || len(getAppTokens()) != initial {
+		t.Fatal("failed generation should report an error and leave tokens unchanged")
+	}
+	body = post(url.Values{"action": {"revoke_token"}, "token_id": {app.ID}})
+	if !strings.Contains(body, "Could not revoke token") {
+		t.Fatal("failed revocation should report an error")
+	}
+	if _, ok := validateUploadToken(app.Token); !ok {
+		t.Fatal("failed revocation changed the live token list")
 	}
 }
 
@@ -430,7 +482,9 @@ func TestHealthz(t *testing.T) {
 
 func TestSaveJSONPermissions(t *testing.T) {
 	p := filepath.Join(filepath.Dir(filepath.Clean(storePath)), "perm.json")
-	saveJSON(p, []string{"a"})
+	if err := saveJSON(p, []string{"a"}); err != nil {
+		t.Fatal(err)
+	}
 	fi, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
