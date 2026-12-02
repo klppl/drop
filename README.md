@@ -253,7 +253,7 @@ Features:
 - View the last 200 lines of the upload log
 - Logout
 
-Login attempts are rate-limited to 10 failures per IP per hour.
+Login attempts are rate-limited to 10 failures per IP per hour. Failed upload-token checks on `POST /` count toward the same limit, and a locked-out IP is refused before its upload body is read.
 
 ---
 

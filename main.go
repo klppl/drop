@@ -479,6 +479,15 @@ func allowLoginAttempt(ip string) bool {
 	return true
 }
 
+// loginLocked reports whether ip has used up its login attempts, without
+// counting an attempt.
+func loginLocked(ip string) bool {
+	loginFailsMu.Lock()
+	defer loginFailsMu.Unlock()
+	a := loginFails[ip]
+	return time.Since(a.last) <= time.Hour && a.count >= maxLoginAttempts
+}
+
 func clearLoginFail(ip string) {
 	loginFailsMu.Lock()
 	defer loginFailsMu.Unlock()
@@ -781,6 +790,22 @@ func validateUploadToken(tok string) (string, bool) {
 	return "", false
 }
 
+// checkUploadToken validates an upload token under the login rate limit. On
+// failure it writes the error response (401 or 429) and returns false.
+func checkUploadToken(w http.ResponseWriter, ip, tok string) (string, bool) {
+	if !allowLoginAttempt(ip) {
+		plainErr(w, http.StatusTooManyRequests, "Too many failed attempts")
+		return "", false
+	}
+	id, ok := validateUploadToken(tok)
+	if !ok {
+		plainErr(w, http.StatusUnauthorized, "Unauthorized")
+		return "", false
+	}
+	clearLoginFail(ip)
+	return id, true
+}
+
 // ── Upload ────────────────────────────────────────────────────────────────────
 
 func handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -795,24 +820,30 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	needFormToken := false
 	var usedTokenID string // app token ID used for this upload (for tracking)
+	ip := clientIP(r)
 	if cfgRequireAuth && isUploader(r) {
 		// Logged-in session (admin or upload) — skip token auth.
 	} else if cfgRequireAuth {
+		// Token checks share the login limiter, so the upload token cannot be
+		// brute-forced here and a locked-out client is refused before its body
+		// is parsed.
 		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-			id, ok := validateUploadToken(strings.TrimPrefix(auth, "Bearer "))
+			id, ok := checkUploadToken(w, ip, strings.TrimPrefix(auth, "Bearer "))
 			if !ok {
-				plainErr(w, http.StatusUnauthorized, "Unauthorized")
 				return
 			}
 			usedTokenID = id
 		} else if h := r.Header.Get("X-Upload-Token"); h != "" {
-			id, ok := validateUploadToken(h)
+			id, ok := checkUploadToken(w, ip, h)
 			if !ok {
-				plainErr(w, http.StatusUnauthorized, "Unauthorized")
 				return
 			}
 			usedTokenID = id
 		} else {
+			if loginLocked(ip) {
+				plainErr(w, http.StatusTooManyRequests, "Too many failed attempts")
+				return
+			}
 			needFormToken = true
 		}
 	}
@@ -825,12 +856,11 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	// Browser form token check.
 	if needFormToken {
 		formTok := r.FormValue("token")
-		id, ok := validateUploadToken(formTok)
+		id, ok := checkUploadToken(w, ip, formTok)
 		if !ok {
 			log.Printf("upload auth failed: needFormToken=true tokenPresent=%v tokenLen=%d hasFile=%v ip=%s ua=%s",
 				formTok != "", len(formTok), r.MultipartForm != nil && len(r.MultipartForm.File["file"]) > 0,
-				clientIP(r), r.UserAgent())
-			plainErr(w, http.StatusUnauthorized, "Unauthorized")
+				ip, r.UserAgent())
 			return
 		}
 		usedTokenID = id
@@ -838,7 +868,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	// Per-IP rate limit for anonymous uploads only; token holders and
 	// logged-in users are trusted (revoke the token to stop abuse).
-	if !cfgRequireAuth && !checkUploadRateLimit(clientIP(r)) {
+	if !cfgRequireAuth && !checkUploadRateLimit(ip) {
 		plainErr(w, http.StatusTooManyRequests,
 			fmt.Sprintf("Upload rate limit exceeded (%d/hour)", cfgUploadRate))
 		return

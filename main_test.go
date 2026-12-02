@@ -707,3 +707,46 @@ func TestLoginRateLimitParallel(t *testing.T) {
 		t.Fatalf("correct password after lockout: got %d, want 429", code)
 	}
 }
+
+func TestUploadTokenRateLimited(t *testing.T) {
+	setAuth(t, "secret")
+	const ip = "203.0.113.51"
+	t.Cleanup(func() { clearLoginFail(ip) })
+	bad := upload{name: "a.txt", data: []byte("x"), headers: map[string]string{"X-Real-IP": ip, "Authorization": "Bearer wrong"}}
+	for i := 0; i < maxLoginAttempts; i++ {
+		if rec := doUpload(t, bad); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d, want 401", i, rec.Code)
+		}
+	}
+	good := bad
+	good.headers = map[string]string{"X-Real-IP": ip, "Authorization": "Bearer secret"}
+	if rec := doUpload(t, good); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("correct token after lockout: got %d, want 429", rec.Code)
+	}
+	// A locked-out client without a header token is refused before its body
+	// is parsed: a malformed multipart body must not produce a parse error.
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("garbage"))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	req.Header.Set("X-Real-IP", ip)
+	rec := httptest.NewRecorder()
+	testHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("locked-out form upload: got %d, want 429", rec.Code)
+	}
+}
+
+func TestUploadTokenSuccessClearsFailures(t *testing.T) {
+	setAuth(t, "secret")
+	const ip = "203.0.113.52"
+	t.Cleanup(func() { clearLoginFail(ip) })
+	for i := 0; i < 3*maxLoginAttempts; i++ {
+		tok := "wrong"
+		if i%2 == 1 {
+			tok = "secret"
+		}
+		u := upload{name: "a.txt", data: []byte("x"), fields: map[string]string{"token": tok}, headers: map[string]string{"X-Real-IP": ip}}
+		if rec := doUpload(t, u); rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("attempt %d locked out although every other upload succeeded", i)
+		}
+	}
+}
