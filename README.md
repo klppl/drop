@@ -143,12 +143,15 @@ services:
       - /srv/drop:/data   # <-- your host path here
 ```
 
-> The container runs as a non-root user (`drop`). Make sure the host directory is owned or writable by UID/GID **65534** (the Alpine `nobody`/`drop` user), or relax permissions with `chmod 777 /srv/drop`.
+> Give the container's non-root `drop` user ownership of the bind-mount directory. From the project directory, after building the image:
 >
 > ```bash
-> mkdir -p /srv/drop/files
-> chown -R 65534:65534 /srv/drop
+> drop_uid=$(docker compose run --rm --no-deps --entrypoint id drop -u)
+> drop_gid=$(docker compose run --rm --no-deps --entrypoint id drop -g)
+> sudo install -d -m 0750 -o "$drop_uid" -g "$drop_gid" /srv/drop
 > ```
+>
+> When reusing an existing data directory, make its contents writable by the same user.
 
 ---
 

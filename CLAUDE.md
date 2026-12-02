@@ -99,5 +99,5 @@ days = MIN_FILE_AGE + (MAX_FILE_AGE − MIN_FILE_AGE) × (1 − size ÷ MAX_FILE
 ## nginx / Docker notes
 
 - nginx uses `envsubst` templating — the active config template is `nginx/templates/default.conf.template`; `nginx/default.conf` is a static fallback
-- The `drop` container runs as non-root user `drop` (UID 65534), with `read_only: true` filesystem and a `/tmp` tmpfs (Go multipart temp files)
+- The `drop` container runs as non-root user `drop`, with `read_only: true` filesystem and a `/tmp` tmpfs (Go multipart temp files). Use `docker compose run --rm --no-deps --entrypoint id drop` to check the image's UID and GID
 - The Docker healthcheck (`--interval=30s`) runs `/app/drop health`, which GETs `/healthz`
