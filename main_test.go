@@ -805,3 +805,22 @@ func TestSanitizeLogFieldTruncates(t *testing.T) {
 		t.Fatal("control characters not replaced")
 	}
 }
+
+func TestCleanOnce(t *testing.T) {
+	setAuth(t, "")
+	name := storedName(t, mediaUpload(t, upload{name: "c.txt", data: []byte("x"), fields: map[string]string{"expires": "10m"}}))
+	m := loadMeta(name)
+	m.Expires = time.Now().Add(-time.Second).Unix()
+	saveMeta(name, m)
+	orphan := metaFile("gone.txt")
+	if err := os.WriteFile(orphan, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanOnce()
+	if _, err := os.Stat(storePath + name); !os.IsNotExist(err) {
+		t.Fatal("cleanOnce kept an expired file")
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("cleanOnce kept orphan metadata")
+	}
+}

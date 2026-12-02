@@ -1394,28 +1394,35 @@ func evictOldest() int {
 	return n
 }
 
-// startCleaner runs hourly: age-based purge via purgeDecay, then disk-pressure
-// eviction if usage exceeds diskHighWatermark.
+// startCleaner runs cleanOnce at startup and then hourly, so a server that
+// restarts more often than hourly still purges and watches the disk.
 func startCleaner() {
+	cleanOnce()
 	ticker := time.NewTicker(1 * time.Hour)
 	for range ticker.C {
-		if n := purgeDecay(); n > 0 {
-			log.Printf("cleaner: purged %d age-expired files", n)
-		}
-		sweepMeta()
-		pct, err := diskUsagePct()
-		if err != nil {
-			log.Printf("cleaner: disk stat error: %v", err)
-			continue
-		}
-		if pct >= float64(diskHighWatermark) {
-			log.Printf("cleaner: disk %.0f%% full (>%d%%), evicting oldest files",
-				pct, diskHighWatermark)
-			n := evictOldest()
-			after, _ := diskUsagePct()
-			log.Printf("cleaner: evicted %d files under disk pressure, disk now %.0f%%",
-				n, after)
-		}
+		cleanOnce()
+	}
+}
+
+// cleanOnce does an age-based purge via purgeDecay, sweeps stale metadata,
+// then evicts the oldest files if disk usage exceeds diskHighWatermark.
+func cleanOnce() {
+	if n := purgeDecay(); n > 0 {
+		log.Printf("cleaner: purged %d age-expired files", n)
+	}
+	sweepMeta()
+	pct, err := diskUsagePct()
+	if err != nil {
+		log.Printf("cleaner: disk stat error: %v", err)
+		return
+	}
+	if pct >= float64(diskHighWatermark) {
+		log.Printf("cleaner: disk %.0f%% full (>%d%%), evicting oldest files",
+			pct, diskHighWatermark)
+		n := evictOldest()
+		after, _ := diskUsagePct()
+		log.Printf("cleaner: evicted %d files under disk pressure, disk now %.0f%%",
+			n, after)
 	}
 }
 
