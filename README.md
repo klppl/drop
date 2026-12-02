@@ -47,6 +47,7 @@ Set these in your `.env` file (copied from `.env.example`).
 |---|---|---|
 | `MAX_FILESIZE` | `256` | Maximum upload size in **MiB**. Also set `NGINX_MAX_BODY_MIB` to `MAX_FILESIZE + 2`. |
 | `NGINX_MAX_BODY_MIB` | `258` | nginx `client_max_body_size`; must stay in sync with `MAX_FILESIZE`. |
+| `TMPFS_SIZE` | `1g` | Size of the RAM-backed `/tmp` where uploads over 32 MiB are held while they arrive (Docker only). Each takes up to `MAX_FILESIZE + 2` MiB, so `1g` fits about 4 maximum-size uploads at once; more get 503 and can retry. |
 
 ### Retention
 

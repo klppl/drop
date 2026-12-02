@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -515,6 +517,22 @@ func TestImgSemWaitCanceled(t *testing.T) {
 	cancel()
 	if err := writeUploaded(ctx, bytes.NewReader(b.Bytes()), io.Discard, "png"); err != context.Canceled {
 		t.Fatalf("got %v, want context.Canceled", err)
+	}
+}
+
+func TestParseErrStatus(t *testing.T) {
+	full := fmt.Errorf("multipart: %w", &os.PathError{Op: "write", Path: "/tmp/multipart-1", Err: syscall.ENOSPC})
+	for _, c := range []struct {
+		err  error
+		want int
+	}{
+		{&http.MaxBytesError{Limit: 1}, http.StatusRequestEntityTooLarge},
+		{full, http.StatusServiceUnavailable},
+		{errors.New("bad boundary"), http.StatusBadRequest},
+	} {
+		if got, _ := parseErrStatus(c.err); got != c.want {
+			t.Errorf("%v: got %d, want %d", c.err, got, c.want)
+		}
 	}
 }
 

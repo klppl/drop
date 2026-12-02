@@ -881,12 +881,12 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		var limitErr *http.MaxBytesError
-		if errors.As(err, &limitErr) {
-			plainErr(w, http.StatusRequestEntityTooLarge, "Upload request exceeds the body size limit")
-		} else {
-			plainErr(w, http.StatusBadRequest, "Bad request: "+err.Error())
+		code, msg := parseErrStatus(err)
+		if code == http.StatusServiceUnavailable {
+			log.Printf("upload spool full: %v", err)
+			w.Header().Set("Retry-After", "60")
 		}
+		plainErr(w, code, msg)
 		return
 	}
 
@@ -1048,6 +1048,21 @@ var imgSem = make(chan struct{}, 4)
 type badImageError struct{ msg string }
 
 func (e badImageError) Error() string { return e.msg }
+
+// parseErrStatus maps a ParseMultipartForm error to a response. A full temp
+// spool (the capped /tmp tmpfs in Docker) is the server's problem and
+// temporary, so it is 503, not 400.
+func parseErrStatus(err error) (int, string) {
+	var limitErr *http.MaxBytesError
+	switch {
+	case errors.As(err, &limitErr):
+		return http.StatusRequestEntityTooLarge, "Upload request exceeds the body size limit"
+	case errors.Is(err, syscall.ENOSPC):
+		return http.StatusServiceUnavailable, "Server is busy with other uploads; try again shortly"
+	default:
+		return http.StatusBadRequest, "Bad request: " + err.Error()
+	}
+}
 
 // newID generates file IDs; a variable so tests can force collisions.
 var newID = randID

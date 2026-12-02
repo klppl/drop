@@ -25,7 +25,11 @@ services:
       - ALL
     read_only: true
     tmpfs:
-      - /tmp  # Go multipart temp files land here
+      # Go spools upload bodies over 32 MiB here, up to MAX_FILESIZE + 2 MiB
+      # each. tmpfs is RAM and counts toward the container's memory, so cap it:
+      # the default fits about 4 maximum-size uploads at once. Uploads that
+      # would overflow it get 503 and can retry.
+      - /tmp:size=${TMPFS_SIZE:-1g},mode=1777,noexec,nosuid,nodev
     environment:
       # Leave UPLOAD_TOKEN empty for open uploads.
       UPLOAD_TOKEN:    ${UPLOAD_TOKEN:-}

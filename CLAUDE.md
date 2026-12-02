@@ -88,6 +88,7 @@ days = MIN_FILE_AGE + (MAX_FILE_AGE − MIN_FILE_AGE) × (1 − size ÷ MAX_FILE
 | `UPLOAD_RATE_LIMIT` | `60` | Anonymous uploads/IP/hour (auth off only); `0` = unlimited |
 | `MAX_FILESIZE` | `256` | MiB; also update `NGINX_MAX_BODY_MIB` to `MAX_FILESIZE + 2` |
 | `NGINX_MAX_BODY_MIB` | `258` | nginx `client_max_body_size`; must stay in sync |
+| `TMPFS_SIZE` | `1g` | Docker `/tmp` tmpfs cap (upload spool); ~4 concurrent max-size uploads |
 | `MAX_FILE_AGE` | `30` | Days (smallest files) |
 | `MIN_FILE_AGE` | `3` | Days (largest files) |
 | `ADMIN_PASSWORD` | `changeme` | `/admin` panel password |
@@ -99,5 +100,5 @@ days = MIN_FILE_AGE + (MAX_FILE_AGE − MIN_FILE_AGE) × (1 − size ÷ MAX_FILE
 ## nginx / Docker notes
 
 - nginx uses `envsubst` templating — the active config template is `nginx/templates/default.conf.template`; `nginx/default.conf` is a static fallback
-- The `drop` container runs as non-root user `drop`, with `read_only: true` filesystem and a `/tmp` tmpfs (Go multipart temp files). Use `docker compose run --rm --no-deps --entrypoint id drop` to check the image's UID and GID
+- The `drop` container runs as non-root user `drop`, with `read_only: true` filesystem and a `/tmp` tmpfs (Go multipart temp files) capped by `TMPFS_SIZE` (default `1g`, `noexec,nosuid,nodev`); a full spool returns 503 with `Retry-After`. Use `docker compose run --rm --no-deps --entrypoint id drop` to check the image's UID and GID
 - The Docker healthcheck (`--interval=30s`) runs `/app/drop health`, which GETs `/healthz`
