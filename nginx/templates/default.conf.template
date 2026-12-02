@@ -7,9 +7,9 @@ server {
     # form overhead so nginx never 413 a legitimately-sized upload before Go does).
     client_max_body_size ${NGINX_MAX_BODY_MIB}m;
 
-    # Allow enough time for large uploads through the proxy.
-    proxy_read_timeout  310s;
-    proxy_send_timeout  310s;
+    # Allow enough time for large uploads (matches Go's 10m Read/WriteTimeout).
+    proxy_read_timeout  600s;
+    proxy_send_timeout  600s;
 
     # Disable request buffering: nginx streams the body directly to the Go
     # backend. Go's MaxBytesReader then enforces the limit immediately without
