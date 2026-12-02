@@ -149,6 +149,8 @@ var (
 	allowedExts   = map[string]bool{
 		"jpg": true, "jpeg": true, "png": true, "gif": true,
 		"webp": true, "avif": true, "heic": true,
+		"mp4": true, "m4v": true, "webm": true, "mov": true, "ogv": true,
+		"mp3": true, "m4a": true, "ogg": true, "oga": true, "opus": true, "wav": true, "flac": true,
 		"pdf": true,
 		"txt": true, "md": true, "csv": true, "log": true, "json": true,
 	}
@@ -350,23 +352,64 @@ func adminTokenRows() []adminTokenRow {
 	return rows
 }
 
-// Formats served inline; all others force download. Only re-encoded rasters are
-// safe for inline rendering — raw formats may carry active content.
-var inlineExts = map[string]bool{
-	"jpg": true, "jpeg": true, "png": true, "gif": true,
+// Fixed response types for inline files. Serve text as plain text regardless of
+// its contents so the browser does not interpret it as active content.
+var inlineTypes = map[string]string{
+	"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
+	"webp": "image/webp", "avif": "image/avif",
+	"mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm", "mov": "video/quicktime", "ogv": "video/ogg",
+	"mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg", "oga": "audio/ogg",
+	"opus": "audio/ogg", "wav": "audio/wav", "flac": "audio/flac",
+	"txt": "text/plain; charset=utf-8", "md": "text/plain; charset=utf-8", "csv": "text/plain; charset=utf-8",
+	"log": "text/plain; charset=utf-8", "json": "text/plain; charset=utf-8",
 }
 
-// Expected MIME prefix per extension; empty = skip check (not reliably detected).
+func isReencodedImage(ext string) bool {
+	switch ext {
+	case "jpg", "jpeg", "png", "gif":
+		return true
+	default:
+		return false
+	}
+}
+
+// Expected MIME prefixes for formats recognized by DetectContentType.
 var extMIME = map[string]string{
 	"jpg": "image/jpeg", "jpeg": "image/jpeg",
 	"png":  "image/png",
 	"gif":  "image/gif",
 	"webp": "image/webp",
-	"avif": "", // ISOBMFF-based; DetectContentType returns octet-stream
-	"heic": "", // ISOBMFF-based; same issue
-	"pdf":  "application/pdf",
-	"txt":  "text/", "md": "text/", "csv": "text/", "log": "text/",
+	"webm": "video/webm",
+	"ogg":  "application/ogg", "oga": "application/ogg", "ogv": "application/ogg", "opus": "application/ogg",
+	"mp3": "audio/mpeg",
+	"wav": "audio/wave", // DetectContentType uses audio/wave for RIFF WAVE
+	"pdf": "application/pdf",
+	"txt": "text/", "md": "text/", "csv": "text/", "log": "text/",
 	"json": "text/", // DetectContentType returns text/plain for JSON
+}
+
+func matchesUploadType(ext, detected string, header []byte) bool {
+	switch ext {
+	case "flac":
+		return len(header) >= 4 && string(header[:4]) == "fLaC"
+	case "mp4", "m4v", "mov", "m4a", "avif", "heic":
+		if len(header) < 8 {
+			return false
+		}
+		switch string(header[4:8]) {
+		case "ftyp":
+			return true
+		case "moov", "mdat", "wide", "free", "skip":
+			return ext == "mov"
+		default:
+			return false
+		}
+	case "mp3":
+		return detected == extMIME[ext] || (len(header) >= 2 && header[0] == 0xFF && header[1]&0xE0 == 0xE0)
+	default:
+		// Extensions added by an admin may not have a known signature.
+		return strings.HasPrefix(detected, extMIME[ext])
+	}
 }
 
 // Validates stored filenames: alphanum ID + dot + ext.
@@ -834,18 +877,15 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	// Sniff MIME from first 512 bytes, then seek back.
 	sniff := make([]byte, 512)
-	nr, _ := f.Read(sniff)
+	nr, _ := io.ReadFull(f, sniff)
 	detected := http.DetectContentType(sniff[:nr])
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		plainErr(w, http.StatusInternalServerError, "Internal error")
 		return
 	}
-	if expected := extMIME[ext]; expected != "" {
-		if !strings.HasPrefix(detected, expected) {
-			plainErr(w, http.StatusBadRequest,
-				fmt.Sprintf("MIME type mismatch (got %q)", detected))
-			return
-		}
+	if !matchesUploadType(ext, detected, sniff[:nr]) {
+		plainErr(w, http.StatusBadRequest, fmt.Sprintf("MIME type mismatch (got %q)", detected))
+		return
 	}
 
 	idLen := minIDLen
@@ -970,12 +1010,9 @@ func createUnique(idLen int, ext string) (*os.File, string, error) {
 }
 
 // writeUploaded re-encodes JPEG/PNG/GIF to strip EXIF; other types are copied
-// as-is. Images that fail to decode are rejected rather than stored raw, since
-// raw bytes would keep EXIF and are served inline.
+// as-is. JPEG/PNG/GIF uploads that fail to decode are rejected.
 func writeUploaded(src io.ReadSeeker, out io.Writer, ext string) error {
-	switch ext {
-	case "jpg", "jpeg", "png", "gif":
-	default:
+	if !isReencodedImage(ext) {
 		_, err := io.Copy(out, src)
 		return err
 	}
@@ -1346,6 +1383,16 @@ func startCleaner() {
 
 // ── File serving ──────────────────────────────────────────────────────────────
 
+type noRangesResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w noRangesResponseWriter) WriteHeader(status int) {
+	// ServeContent sets Accept-Ranges to bytes just before writing headers.
+	w.Header().Set("Accept-Ranges", "none")
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func handleFiles(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, filePrefix)
 	if name == "" || !safeBasename.MatchString(name) {
@@ -1376,21 +1423,35 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'")
 	w.Header().Set("X-Frame-Options", "DENY")
 
-	// Only re-encoded rasters are safe inline; force download for everything else.
 	// name is regex-validated so embedding in the filename attribute is safe.
 	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
-	if inlineExts[ext] {
-		w.Header().Set("Content-Disposition", "inline")
+	if contentType := inlineTypes[ext]; contentType != "" && !meta.Burn {
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Disposition", `inline; filename="`+name+`"`)
+		csp := "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'"
+		switch {
+		case strings.HasPrefix(contentType, "image/"):
+			csp += "; img-src 'self'; sandbox"
+		case strings.HasPrefix(contentType, "video/"), strings.HasPrefix(contentType, "audio/"):
+			// Chrome's media document needs its origin for the player's request.
+			csp += "; media-src 'self'; sandbox allow-same-origin"
+		default:
+			csp += "; sandbox"
+		}
+		w.Header().Set("Content-Security-Policy", csp)
 	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
 	}
 
 	path := storePath + name
 	if meta.Burn {
 		w.Header().Set("Cache-Control", "no-store")
+		r.Header.Del("Range")
+		w = noRangesResponseWriter{w}
 		// Admins can look without burning; HEAD never burns.
 		if r.Method == http.MethodGet && !isAdmin(r) {
 			// Rename is atomic, so exactly one request claims the file.
@@ -1402,9 +1463,8 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 			os.Remove(metaFile(name))
 			defer os.Remove(claimed)
 			path = claimed
-			// Always send the full body: a 206 or 304 would burn the file
-			// without delivering it.
-			for _, h := range []string{"Range", "If-Range", "If-Modified-Since", "If-None-Match"} {
+			// A conditional response could burn the file without delivering it.
+			for _, h := range []string{"If-Range", "If-Modified-Since", "If-None-Match", "If-Unmodified-Since", "If-Match"} {
 				r.Header.Del(h)
 			}
 		}
@@ -1847,7 +1907,7 @@ func listFiles() ([]adminFileRow, int, string) {
 			Size:      fmtSize(f.size),
 			Age:       fmtAge(age),
 			ExpiresIn: expStr,
-			IsImage:   inlineExts[ext] && !meta.Burn, // a thumbnail would not burn, but keep it hidden
+			IsImage:   isReencodedImage(ext) && !meta.Burn,
 			Burn:      meta.Burn,
 		}
 	}

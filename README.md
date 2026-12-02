@@ -198,7 +198,7 @@ The browser page remembers delete tokens for you (see below).
 
 ### Burn after reading
 
-With `burn=1` the first `GET` claims the file and deletes it once served. `HEAD` requests and views from a logged-in admin do not count. Range requests get the full file, since a partial response would burn the file without delivering it. Chat apps that unfurl links (Slack, Discord, etc.) will fetch the URL and use up the download, so share burn links where previews are off.
+With `burn=1` the first `GET` claims the file and deletes it once served. `HEAD` requests and views from a logged-in admin do not count. Burn files are served as attachments, and the claiming request gets the full file even if it asks for a byte range. Chat apps that unfurl links (Slack, Discord, etc.) will fetch the URL and use up the download, so share burn links where previews are off.
 
 ### Browser
 
@@ -289,12 +289,16 @@ docker compose exec drop /app/drop purge
 | Category | Extensions |
 |---|---|
 | Images | `jpg`, `jpeg`, `png`, `gif`, `webp`, `avif`, `heic` |
+| Video | `mp4`, `m4v`, `webm`, `mov`, `ogv` |
+| Audio | `mp3`, `m4a`, `ogg`, `oga`, `opus`, `wav`, `flac` |
 | Documents | `pdf` |
 | Text | `txt`, `md`, `csv`, `log`, `json` |
 
 These are the defaults; the admin panel can change the list. SVG, HTML, and XML are intentionally excluded (XSS risk).
 
-JPEG, PNG, and GIF uploads are decoded and re-encoded to strip EXIF metadata before storage; files that do not decode are rejected. Images over 50 megapixels, and GIFs whose frames add up to more than 200 megapixels, are rejected to prevent decompression bombs. Only JPEG, PNG and GIF are shown inline; everything else (including text pastes) is served as a download.
+JPEG, PNG, and GIF uploads are decoded and re-encoded to strip EXIF metadata before storage. Uploads of these formats are rejected if decoding fails or the image exceeds 50 megapixels. GIFs are also rejected if their frames add up to more than 200 megapixels. WebP and AVIF are stored as uploaded. The admin panel generates thumbnails only for re-encoded images.
+
+JPEG, PNG, GIF, WebP, AVIF, and the listed video and audio formats open inline when supported by the browser. Text files and pastes open as plain text. PDF, HEIC, additional extensions enabled in the admin panel, and burn files are served as downloads.
 
 ---
 
