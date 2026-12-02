@@ -913,3 +913,23 @@ func TestEvictOldest(t *testing.T) {
 	}
 	wantGone(names, 0)
 }
+
+func TestSecretPagesNotCached(t *testing.T) {
+	setAuth(t, "master")
+	sess := loginUpload(t, "master")
+	recs := map[string]*httptest.ResponseRecorder{
+		"index":  do(http.MethodGet, "/", nil, sess),
+		"sharex": do(http.MethodGet, "/?sharex", nil, sess),
+		"hupl":   do(http.MethodGet, "/?hupl", nil, sess),
+		"admin":  do(http.MethodGet, "/admin", nil, ""),
+		"upload": doUpload(t, upload{name: "n.txt", data: []byte("x"), cookie: sess}),
+	}
+	for name, rec := range recs {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: got %d", name, rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", name, cc)
+		}
+	}
+}

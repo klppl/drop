@@ -981,6 +981,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Expires", exp.UTC().Format(time.RFC3339))
 	}
 	w.Header().Set("X-Delete-Token", deleteToken)
+	w.Header().Set("Cache-Control", "no-store")
 
 	url := siteURL(r) + filePrefix + basename
 	isCLI := r.FormValue("formatted") == "" &&
@@ -1812,6 +1813,7 @@ hr{border:none;border-top:1px solid #222;margin:1.5em 0}
 func handleAdmin(w http.ResponseWriter, r *http.Request) {
 	data := adminData{MaxAge: cfgMaxFileAgeDays}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store") // CSRF token, new app tokens
 
 	if r.Method == http.MethodPost {
 		if err := r.ParseForm(); err != nil {
@@ -2482,6 +2484,7 @@ func serveShareX(w http.ResponseWriter, r *http.Request) {
 	urlJSON, _ := json.Marshal(siteURL(r))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Disposition", `attachment; filename="drop.sxcu"`)
+	w.Header().Set("Cache-Control", "no-store")
 	fmt.Fprintf(w, `{
   "Version": "14.0.0",
   "Name": "drop",
@@ -2508,6 +2511,7 @@ func serveHupl(w http.ResponseWriter, r *http.Request) {
 	urlJSON, _ := json.Marshal(siteURL(r))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Disposition", `attachment; filename="drop.hupl"`)
+	w.Header().Set("Cache-Control", "no-store")
 	fmt.Fprintf(w, `{"url": %s, "fileParam": "file", "headers": {%s}, "responseType": "text"}`,
 		urlJSON, auth)
 }
@@ -2598,6 +2602,7 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store") // may embed the session's upload token
 	indexTpl.Execute(w, indexData{
 		SiteURL:  siteURL(r),
 		MaxSize:  cfgMaxFilesizeMiB,
