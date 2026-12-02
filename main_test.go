@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/png"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -397,28 +399,122 @@ func TestImageChecks(t *testing.T) {
 	storedName(t, doUpload(t, upload{name: "anim.gif", data: b.Bytes()}))
 }
 
-func TestCreateUniqueNeverOverwrites(t *testing.T) {
+func stage(t *testing.T, content string) string {
+	t.Helper()
+	f, err := os.CreateTemp(storePath, stagePrefix+"*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(content)
+	f.Close()
+	t.Cleanup(func() { os.Remove(f.Name()) })
+	return f.Name()
+}
+
+func TestPublishUniqueNeverOverwrites(t *testing.T) {
 	ids := []string{"same", "same", "diff"}
 	old := newID
 	newID = func(int) string { id := ids[0]; ids = ids[1:]; return id }
 	t.Cleanup(func() { newID = old })
 
-	f1, n1, err := createUnique(4, "txt")
+	n1, err := publishUnique(stage(t, "first"), 4, "txt", fileMeta{Burn: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f1.WriteString("first")
-	f1.Close()
-	f2, n2, err := createUnique(4, "txt")
+	n2, err := publishUnique(stage(t, "second"), 4, "txt", fileMeta{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f2.Close()
+	t.Cleanup(func() { removeStored(n1); removeStored(n2) })
 	if n1 != "same.txt" || n2 != "diff.txt" {
 		t.Fatalf("got %s, %s; want same.txt, diff.txt", n1, n2)
 	}
 	if b, _ := os.ReadFile(storePath + n1); string(b) != "first" {
 		t.Fatal("existing file was overwritten")
+	}
+	if !loadMeta(n1).Burn || loadMeta(n2).Burn {
+		t.Fatal("metadata was not published with its file")
+	}
+}
+
+// Staged uploads are never listed or served, and the cleaner removes old ones.
+func TestStagedUploadsHidden(t *testing.T) {
+	p := stage(t, "partial")
+	name := filepath.Base(p)
+	for _, f := range readStoreFiles() {
+		if f.name == name {
+			t.Fatal("staged upload listed as a stored file")
+		}
+	}
+	if rec := do(http.MethodGet, "/f/"+name, nil, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("staged upload served: got %d", rec.Code)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	os.Chtimes(p, old, old)
+	sweepMeta()
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatal("stale staged upload not swept")
+	}
+}
+
+func TestSymlinkNotServed(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "secret.txt")
+	os.WriteFile(target, []byte("secret"), 0644)
+	if err := os.Symlink(target, storePath+"link.txt"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(storePath + "link.txt") })
+	if rec := do(http.MethodGet, "/f/link.txt", nil, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("symlink served: got %d", rec.Code)
+	}
+}
+
+// A request that loses a burn race gets a plain 404, not an attachment.
+func TestLostBurnRaceIsPlain404(t *testing.T) {
+	name := storedName(t, doUpload(t, upload{name: "race.txt", data: []byte("once"), fields: map[string]string{"burn": "1"}}))
+	if rec := do(http.MethodGet, "/f/"+name, nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("first GET: got %d", rec.Code)
+	}
+	rec := do(http.MethodGet, "/f/"+name, nil, "")
+	if rec.Code != http.StatusNotFound || rec.Header().Get("Content-Disposition") != "" {
+		t.Fatalf("second GET: got %d with Content-Disposition %q", rec.Code, rec.Header().Get("Content-Disposition"))
+	}
+}
+
+func TestGIFFrameCap(t *testing.T) {
+	old := maxGIFFrames
+	maxGIFFrames = 2
+	t.Cleanup(func() { maxGIFFrames = old })
+	g := &gif.GIF{}
+	for i := 0; i < 3; i++ {
+		g.Image = append(g.Image, image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black, color.White}))
+		g.Delay = append(g.Delay, 0)
+	}
+	var b bytes.Buffer
+	if err := gif.EncodeAll(&b, g); err != nil {
+		t.Fatal(err)
+	}
+	rec := doUpload(t, upload{name: "many.gif", data: b.Bytes()})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "frames") {
+		t.Fatalf("GIF over frame cap: got %d %q, want 400", rec.Code, rec.Body.String())
+	}
+}
+
+func TestImgSemWaitCanceled(t *testing.T) {
+	for i := 0; i < cap(imgSem); i++ {
+		imgSem <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for i := 0; i < cap(imgSem); i++ {
+			<-imgSem
+		}
+	})
+	var b bytes.Buffer
+	png.Encode(&b, image.NewRGBA(image.Rect(0, 0, 1, 1)))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := writeUploaded(ctx, bytes.NewReader(b.Bytes()), io.Discard, "png"); err != context.Canceled {
+		t.Fatalf("got %v, want context.Canceled", err)
 	}
 }
 
@@ -924,6 +1020,9 @@ func TestCleanOnce(t *testing.T) {
 	if err := os.WriteFile(orphan, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// Past the grace period that spares uploads still being published.
+	past := time.Now().Add(-10 * time.Minute)
+	os.Chtimes(orphan, past, past)
 	cleanOnce()
 	if _, err := os.Stat(storePath + name); !os.IsNotExist(err) {
 		t.Fatal("cleanOnce kept an expired file")

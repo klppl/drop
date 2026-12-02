@@ -40,7 +40,7 @@ Tests live in `main_test.go` and drive the real handler from `newMux()` against 
 All code lives in a single file: `main.go` (tests in `main_test.go`). The binary runs as an HTTP server (default port 8080) behind nginx.
 
 **Request flow:**
-- `POST /` (multipart) → `handleUpload` — authenticates, validates the extension and checks known file signatures, re-encodes JPEG/PNG/GIF to strip EXIF, creates `/data/files/<id>.<ext>` with `O_EXCL`, writes `/data/meta/<name>.json`, logs to `/data/uploads.log`. Optional fields: `id_length`, `expires`, `burn`. Response headers: `X-Delete-Token`, `X-Expires`
+- `POST /` (multipart) → `handleUpload` — authenticates, validates the extension and checks known file signatures, re-encodes JPEG/PNG/GIF to strip EXIF, writes to a `.upload-*` staging file, then `publishUnique` claims an ID by creating `/data/meta/<name>.json` with `O_EXCL` and hard-links the file into place (never half-written, never without metadata), logs to `/data/uploads.log`. Optional fields: `id_length`, `expires`, `burn`. Response headers: `X-Delete-Token`, `X-Expires`
 - `POST /` (urlencoded) → `action=login` / `action=logout` for upload-token browser sessions (body capped at 64 KiB; multipart bodies must never be parsed here, before auth)
 - `GET|HEAD /f/<id>.<ext>` → `handleFiles` — serves supported images, video, audio, and plain text inline with range support. Expired files return 404 and are removed. Burn files are full-file downloads claimed by atomic rename into `/data/burn/` on the first non-admin GET
 - `DELETE /f/<id>.<ext>` → `handleDelete` — requires `X-Delete-Token` matching the stored sha256 hash
@@ -53,7 +53,7 @@ All code lives in a single file: `main.go` (tests in `main_test.go`). The binary
 - Session/login-fail janitor (every 30 min)
 
 **Storage:**
-- Files: `/data/files/<randomID>.<ext>` (4–24 char alphanum IDs); always delete via `removeStored` so metadata goes too
+- Files: `/data/files/<randomID>.<ext>` (4–24 char alphanum IDs); always delete via `removeStored` so metadata goes too. Dotfiles there are staged uploads: never listed or served, swept after 1h
 - Metadata: `/data/meta/<name>.json` (`fileMeta`: delete-token hash, expires, burn); missing = zero value
 - App tokens: `/data/tokens.json` (plaintext so per-token configs can be re-downloaded; written 0600 via `writeFileAtomic`)
 - Log: `/data/uploads.log` (TSV: timestamp, IP, size, original name, stored name)
@@ -70,10 +70,10 @@ days = MIN_FILE_AGE + (MAX_FILE_AGE − MIN_FILE_AGE) × (1 − size ÷ MAX_FILE
 - PDF, HEIC, extensions outside the built-in inline list, and burn files are served as `application/octet-stream` attachments with `default-src 'none'; frame-ancestors 'none'; sandbox`
 - SVG, HTML, XML are intentionally not in the allowlist (XSS risk)
 - Upload token auth checked via `Authorization: Bearer` header, `X-Upload-Token` header, or form field
-- Admin password compared with `subtle.ConstantTimeCompare`; login rate-limited per IP (10 attempts/hour). `allowLoginAttempt` checks and counts in one locked step
-- Upload-token checks (header or form field) share the login limiter via `checkUploadToken`; a locked-out IP gets 429 before its multipart body is parsed
+- Admin password compared with `subtle.ConstantTimeCompare`; login rate-limited per IP (10 failures/hour). `tryLogin` verifies and counts in one locked step, with separate `admin` and `upload` counters so a valid upload token cannot reset admin failures
+- Upload-token checks (header or form field) share the `upload` login counter via `checkUploadToken`; a locked-out IP gets 429 before its multipart body is parsed
 - `X-Real-IP` (set by nginx from `$remote_addr`) is trusted over `X-Forwarded-For` (client-controlled)
-- Decompression-bomb guard: image dimensions checked via `image.DecodeConfig` before full decode (50 MP cap); GIF frames summed by `gifTotalPixels` (200 MP cap)
+- Decompression-bomb guard: image dimensions checked via `image.DecodeConfig` before full decode (50 MP cap); GIF frames summed by `gifTotalPixels` (200 MP and 10,000-frame caps)
 - JPEG/PNG/GIF uploads that fail to decode are rejected
 - ShareX/Hupl configs only embed a token for logged-in sessions; anonymous downloads (auth off) get none
 - Upload sessions keep their token in memory only, and die when it is revoked

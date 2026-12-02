@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -39,6 +40,8 @@ const (
 	maxIDLen   = 24
 	maxExtLen  = 7
 	filePrefix = "/f/"
+	// stagePrefix marks uploads still being written; never served or listed.
+	stagePrefix = ".upload-"
 )
 
 // Storage paths, derived from DATA_DIR (default /data) by setDataDir.
@@ -710,11 +713,11 @@ func readStoreFiles() []storeFile {
 	}
 	files := make([]storeFile, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
+		if strings.HasPrefix(e.Name(), ".") {
+			continue // staged uploads
 		}
 		info, err := e.Info()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		files = append(files, storeFile{e.Name(), info.Size(), info.ModTime()})
@@ -962,21 +965,25 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	deleteToken := randHex(16)
 	meta.DeleteHash = hashToken(deleteToken)
 
-	out, basename, err := createUnique(idLen, ext)
+	// Write to a staging file first, so a half-written upload is never
+	// served; publishUnique makes it visible together with its metadata.
+	out, err := os.CreateTemp(storePath, stagePrefix+"*")
 	if err != nil {
 		log.Printf("upload create error: %v", err)
 		plainErr(w, http.StatusInternalServerError, "Could not save file")
 		return
 	}
-	dest := storePath + basename
+	defer os.Remove(out.Name())
 
 	// Re-encode JPEG/PNG/GIF to strip EXIF; raw copy for all others.
-	werr := writeUploaded(f, out, ext)
+	werr := writeUploaded(r.Context(), f, out, ext)
+	if werr == nil {
+		werr = out.Chmod(0644)
+	}
 	if cerr := out.Close(); werr == nil {
 		werr = cerr
 	}
 	if werr != nil {
-		os.Remove(dest)
 		var bad badImageError
 		if errors.As(werr, &bad) {
 			plainErr(w, http.StatusBadRequest, bad.Error())
@@ -987,12 +994,13 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := saveMeta(basename, meta); err != nil {
-		removeStored(basename)
-		log.Printf("upload meta error: %v", err)
+	basename, err := publishUnique(out.Name(), idLen, ext, meta)
+	if err != nil {
+		log.Printf("upload publish error: %v", err)
 		plainErr(w, http.StatusInternalServerError, "Could not save file")
 		return
 	}
+	dest := storePath + basename
 
 	// Token is never logged.
 	if fi, err := os.Stat(dest); err == nil {
@@ -1028,6 +1036,10 @@ const maxImagePixels = 50_000_000
 // GIF frames decode to 1 byte/pixel each, so cap the sum over all frames.
 var maxGIFTotalPixels int64 = 200_000_000
 
+// maxGIFFrames caps the frame count too: thousands of 1x1 frames have almost
+// no pixel area but still cost CPU and memory to decode and re-encode.
+var maxGIFFrames = 10_000
+
 // imgSem limits concurrent image re-encodes. Each 50 MP decode holds ~200 MB
 // of pixel data; without a cap, many simultaneous uploads can exhaust memory.
 var imgSem = make(chan struct{}, 4)
@@ -1040,32 +1052,56 @@ func (e badImageError) Error() string { return e.msg }
 // newID generates file IDs; a variable so tests can force collisions.
 var newID = randID
 
-// createUnique creates storePath/<random id>.<ext> exclusively, retrying on
-// the rare ID collision instead of overwriting someone else's file.
-func createUnique(idLen int, ext string) (*os.File, string, error) {
+// publishUnique gives a staged upload a free random ID. It claims the ID by
+// creating its metadata file exclusively, then hard-links the staged file in
+// place, so a reader never sees a file without its expiry or burn flag and an
+// existing upload is never overwritten.
+func publishUnique(staged string, idLen int, ext string, meta fileMeta) (string, error) {
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "", err
+	}
 	for i := 0; i < 10; i++ {
-		basename := newID(idLen) + "." + ext
-		if !safeBasename.MatchString(basename) {
-			return nil, "", fmt.Errorf("unsafe basename %q", basename)
-		}
-		f, err := os.OpenFile(storePath+basename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-		if err == nil {
-			return f, basename, nil
-		}
-		if !os.IsExist(err) {
-			return nil, "", err
-		}
 		// Short IDs fill up; grow the ID after a few collisions.
-		if i >= 2 && idLen < maxIDLen {
+		if i >= 3 && idLen < maxIDLen {
 			idLen++
 		}
+		basename := newID(idLen) + "." + ext
+		if !safeBasename.MatchString(basename) {
+			return "", fmt.Errorf("unsafe basename %q", basename)
+		}
+		if _, err := os.Lstat(storePath + basename); err == nil {
+			continue
+		}
+		mp := metaFile(basename)
+		mf, err := os.OpenFile(mp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if os.IsExist(err) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		_, werr := mf.Write(b)
+		if cerr := mf.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr == nil {
+			werr = os.Link(staged, storePath+basename)
+		}
+		if werr != nil {
+			os.Remove(mp)
+			if os.IsExist(werr) {
+				continue
+			}
+			return "", werr
+		}
+		return basename, nil
 	}
-	return nil, "", fmt.Errorf("could not find a free file ID")
+	return "", fmt.Errorf("could not find a free file ID")
 }
 
 // writeUploaded re-encodes JPEG/PNG/GIF to strip EXIF; other types are copied
 // as-is. JPEG/PNG/GIF uploads that fail to decode are rejected.
-func writeUploaded(src io.ReadSeeker, out io.Writer, ext string) error {
+func writeUploaded(ctx context.Context, src io.ReadSeeker, out io.Writer, ext string) error {
 	if !isReencodedImage(ext) {
 		_, err := io.Copy(out, src)
 		return err
@@ -1085,7 +1121,10 @@ func writeUploaded(src io.ReadSeeker, out io.Writer, ext string) error {
 	}
 	if ext == "gif" {
 		total, err := gifTotalPixels(src)
-		if err != nil {
+		var bad badImageError
+		if errors.As(err, &bad) {
+			return bad
+		} else if err != nil {
 			return badImageError{"Could not decode image"}
 		}
 		if total > maxGIFTotalPixels {
@@ -1097,8 +1136,14 @@ func writeUploaded(src io.ReadSeeker, out io.Writer, ext string) error {
 		}
 	}
 
-	imgSem <- struct{}{}
-	defer func() { <-imgSem }()
+	// Give up the wait if the client goes away, so dead requests do not
+	// queue for decode slots.
+	select {
+	case imgSem <- struct{}{}:
+		defer func() { <-imgSem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	switch ext {
 	case "gif":
@@ -1153,6 +1198,7 @@ func gifTotalPixels(r io.Reader) (int64, error) {
 		}
 	}
 	var total int64
+	frames := 0
 	for {
 		b, err := br.ReadByte()
 		if err != nil {
@@ -1167,6 +1213,9 @@ func gifTotalPixels(r io.Reader) (int64, error) {
 				return 0, err
 			}
 		case 0x2C: // image descriptor
+			if frames++; frames > maxGIFFrames {
+				return 0, badImageError{fmt.Sprintf("GIF has more than %d frames", maxGIFFrames)}
+			}
 			d := make([]byte, 9)
 			if _, err := io.ReadFull(br, d); err != nil {
 				return 0, err
@@ -1239,7 +1288,7 @@ func appendLog(r *http.Request, size int64, origName, stored string) {
 	}
 	fmt.Fprintf(logWriter, "%s\t%s\t%d\t%s\t%s\n",
 		time.Now().UTC().Format(time.RFC3339),
-		clientIP(r), size, sanitizeLogField(origName), stored)
+		sanitizeLogField(clientIP(r)), size, sanitizeLogField(origName), stored)
 }
 
 // ── Per-file metadata ─────────────────────────────────────────────────────────
@@ -1323,8 +1372,8 @@ func isTruthy(v string) bool {
 	return false
 }
 
-// sweepMeta removes metadata whose file is gone and leftover burn files from
-// requests that died mid-download.
+// sweepMeta removes metadata whose file is gone, staged uploads left by a
+// crash, and leftover burn files from requests that died mid-download.
 func sweepMeta() {
 	if entries, err := os.ReadDir(metaPath); err == nil {
 		for _, e := range entries {
@@ -1332,8 +1381,23 @@ func sweepMeta() {
 			if !ok {
 				continue
 			}
-			if _, err := os.Stat(storePath + name); os.IsNotExist(err) {
-				os.Remove(metaPath + e.Name())
+			if _, err := os.Lstat(storePath + name); os.IsNotExist(err) {
+				// The grace period spares an upload between writing its
+				// metadata and linking its file.
+				if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > 5*time.Minute {
+					os.Remove(metaPath + e.Name())
+				}
+			}
+		}
+	}
+	if entries, err := os.ReadDir(storePath); err == nil {
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), stagePrefix) {
+				continue
+			}
+			// Uploads can take up to the 10-minute server timeout.
+			if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+				os.Remove(storePath + e.Name())
 			}
 		}
 	}
@@ -1508,7 +1572,8 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fi, err := os.Stat(storePath + name)
+	// Lstat: never follow a symlink out of the store.
+	fi, err := os.Lstat(storePath + name)
 	if err != nil || !fi.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
@@ -1519,6 +1584,33 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+
+	// Claim and open the file before setting any headers, so a 404 from a
+	// lost burn race or a concurrent delete is a plain 404, not an
+	// attachment.
+	path := storePath + name
+	// Admins can look without burning; HEAD never burns.
+	claim := meta.Burn && r.Method == http.MethodGet && !isAdmin(r)
+	if claim {
+		// Rename is atomic, so exactly one request claims the file.
+		claimed := burnPath + randHex(8) + "-" + name
+		if err := os.Rename(path, claimed); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		// Fresh mtime so sweepMeta does not remove it mid-download.
+		now := time.Now()
+		os.Chtimes(claimed, now, now)
+		os.Remove(metaFile(name))
+		defer os.Remove(claimed)
+		path = claimed
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -1545,35 +1637,21 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
 	}
 
-	path := storePath + name
 	if meta.Burn {
 		w.Header().Set("Cache-Control", "no-store")
 		r.Header.Del("Range")
 		w = noRangesResponseWriter{w}
-		// Admins can look without burning; HEAD never burns.
-		if r.Method == http.MethodGet && !isAdmin(r) {
-			// Rename is atomic, so exactly one request claims the file.
-			claimed := burnPath + randHex(8) + "-" + name
-			if err := os.Rename(path, claimed); err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			os.Remove(metaFile(name))
-			defer os.Remove(claimed)
-			path = claimed
+		if claim {
 			// A conditional response could burn the file without delivering it.
 			for _, h := range []string{"If-Range", "If-Modified-Since", "If-None-Match", "If-Unmodified-Since", "If-Match"} {
 				r.Header.Del(h)
 			}
 		}
+	} else {
+		// Revalidate each time, so a cache cannot keep serving a file after
+		// it is deleted or expires.
+		w.Header().Set("Cache-Control", "no-cache")
 	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer f.Close()
 	http.ServeContent(w, r, name, fi.ModTime(), f)
 }
 
@@ -1839,8 +1917,10 @@ func handleAdmin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store") // CSRF token, new app tokens
 
 	if r.Method == http.MethodPost {
+		// Admin forms are small; without a cap ParseForm reads up to 10 MiB.
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
+			plainErr(w, http.StatusBadRequest, "Bad request")
 			return
 		}
 		action := r.FormValue("action")
